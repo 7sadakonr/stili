@@ -13,6 +13,7 @@ export interface Project { id: string; name: string; path: string }
 export interface Config {
   loop: boolean; label: string; maxRounds: number; maxMinutes: number; compact: number;
   models: { orchestrator: string; worker: string; advisor: string; summarizer: string };
+  claudeConfigDir?: string;
 }
 
 export const home = () => process.env.STILI_HOME ?? join(homedir(), ".stili");

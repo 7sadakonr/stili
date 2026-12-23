@@ -1,4 +1,6 @@
+import { homedir } from "node:os";
 import type { Role } from "./policy";
+import { config } from "./store";
 
 export interface ToolRequest { tool: string; input: any }
 export type ToolReply = { behavior: "allow"; updatedInput: any } | { behavior: "deny"; message: string };
@@ -17,12 +19,16 @@ export interface AgentLike {
 }
 
 // ตัดตัวแปรของ session แม่ออก แต่คง CLAUDE_CONFIG_DIR ไว้เพื่อใช้ login เดิม
+// ถ้าตั้ง claudeConfigDir ใน config.json จะใช้ค่านั้นแทน
 export function childEnv(): Record<string, string> {
-  return Object.fromEntries(
+  const env = Object.fromEntries(
     Object.entries(process.env).filter(
       ([k, v]) => v !== undefined && k !== "CLAUDECODE" && !k.startsWith("CLAUDE_CODE_") && k !== "CLAUDE_JOB_DIR",
     ),
   ) as Record<string, string>;
+  const dir = config().claudeConfigDir;
+  if (dir) env.CLAUDE_CONFIG_DIR = dir.replace(/^~(?=\/|$)/, homedir());
+  return env;
 }
 
 export class ClaudeAgent implements AgentLike {

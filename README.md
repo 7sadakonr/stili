@@ -42,6 +42,8 @@ GitHub issue ที่เปิดอยู่และติด label `stili` �
   "models": { "orchestrator": "opus", "worker": "sonnet", "advisor": "opus", "summarizer": "haiku" } }
 ```
 
+`claudeConfigDir` กำหนดบัญชีที่ agent ทุกตัวใช้ เช่น `"~/.claude-2"` ถ้าไม่ตั้ง จะใช้ `CLAUDE_CONFIG_DIR` ของเทอร์มินัลที่เปิด server
+
 ## สิทธิ์และความเสี่ยง
 
 - อัตโนมัติ: อ่านและแก้ไฟล์ใน worktree, คำสั่งอ่านอย่างเดียว, `git add/commit`, คำสั่งเทสต์และ build
