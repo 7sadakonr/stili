@@ -39,7 +39,9 @@ async function main([cmd, ...args]: string[]) {
     console.log(link(info));
     if (!args.includes("--no-browser")) Bun.spawn([process.platform === "darwin" ? "open" : "xdg-open", link(info)]);
   } else if (cmd === "bug") {
-    const input = args.length ? { title: args[0]!, body: flag(args, "--body") ?? "" } : JSON.parse(await Bun.stdin.text());
+    // stdin: บรรทัดแรกเป็นหัวข้อ ที่เหลือเป็นรายละเอียด
+    const [first = "", ...rest] = args.length ? [] : (await Bun.stdin.text()).trim().split("\n");
+    const input = args.length ? { title: args[0]!, body: flag(args, "--body") ?? "" } : { title: first, body: rest.join("\n").trim() };
     const t = store.addTask(store.addProject(process.cwd()), { ...input, source: "cli" });
     console.log(`เข้าคิวแล้ว ${t.id}: ${t.title}`);
     if (!(await alive())) console.log("server ยังไม่เปิด ใช้ /stili:web เพื่อให้เริ่มทำงาน");

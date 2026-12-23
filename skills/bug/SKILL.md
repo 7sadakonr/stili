@@ -11,7 +11,8 @@ If it is empty, ask what the bug is. Otherwise write a one-line title and a body
 
 ```bash
 bun "${CLAUDE_PLUGIN_ROOT}/bin/stili.ts" bug <<'STILI_EOF'
-{"title": "...", "body": "..."}
+<one-line title>
+<body, as many lines as needed>
 STILI_EOF
 ```
 
