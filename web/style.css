@@ -1,5 +1,5 @@
-:root{--bg:#f5f4f1;--panel:#fff;--line:#dedbd4;--ink:#1f1e1b;--mute:#6f6b63;--acc:#1f5f8b;--ok:#2d6a43;--warn:#8a5a00;--bad:#9b2c2c}
-@media (prefers-color-scheme:dark){:root{--bg:#181816;--panel:#222220;--line:#3a3935;--ink:#ecebe6;--mute:#a19d94;--acc:#3b83b5;--ok:#7cc495;--warn:#e0b25a;--bad:#e58c8c}}
+:root{--bg:#f5f4f1;--panel:#fff;--line:#dedbd4;--ink:#1f1e1b;--mute:#6f6b63;--acc:#1f5f8b;--btn:#1f5f8b;--ok:#2d6a43;--warn:#8a5a00;--bad:#9b2c2c}
+@media (prefers-color-scheme:dark){:root{--bg:#181816;--panel:#222220;--line:#3a3935;--ink:#ecebe6;--mute:#a19d94;--acc:#6fb0dd;--btn:#2f6f9c;--ok:#7cc495;--warn:#e0b25a;--bad:#e58c8c}}
 *{box-sizing:border-box;margin:0;padding:0}
 [hidden]{display:none!important}
 body{background:var(--bg);color:var(--ink);font:14px/1.55 -apple-system,"Sukhumvit Set",sans-serif;height:100vh;display:flex;flex-direction:column}
@@ -7,7 +7,7 @@ header{display:flex;flex-wrap:wrap;gap:12px;align-items:center;padding:10px 16px
 header b{font-size:16px}
 select,button,input,textarea{font:inherit;border:1px solid var(--line);background:var(--panel);color:var(--ink);border-radius:6px;padding:5px 11px}
 button{cursor:pointer}
-button.pri{background:var(--acc);border-color:var(--acc);color:#fff}
+button.pri{background:var(--btn);border-color:var(--btn);color:#fff}
 button.link{border:0;background:none;color:var(--acc);padding:0}
 :focus-visible{outline:2px solid var(--acc);outline-offset:1px}
 .sp{flex:1}
