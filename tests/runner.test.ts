@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { AgentLike, AgentOptions } from "../src/agent";
+import { RateLimited, type AgentLike, type AgentOptions } from "../src/agent";
 import * as git from "../src/git";
 import { Run, type Deps } from "../src/runner";
 import * as store from "../src/store";
@@ -21,10 +21,10 @@ function fake(script: (o: AgentOptions, text: string) => Promise<string> | strin
   }) satisfies AgentLike;
 }
 const fix = (dir: string) => writeFileSync(join(dir, "sum.js"), "export const sum = (a, b) => a + b;\n");
-function setup(teamId = "bugfix", place?: store.Place) {
+function setup(teamId = "bugfix", place?: store.Place, patch: Partial<teams.Team> = { verify: false }) {
   const s = sandbox();
   const p = store.addProject(s.repo);
-  return { ...s, p, task: store.addTask(p, { title: "sum ผิด", source: "web", team: teams.team(teamId)!, place }) };
+  return { ...s, p, task: store.addTask(p, { title: "sum ผิด", source: "web", team: { ...teams.team(teamId)!, ...patch }, place }) };
 }
 
 test("parseVerdict takes the last json block and rejects incomplete ones", () => {
@@ -130,8 +130,8 @@ test("pr team that changed nothing escalates instead of opening a PR", async () 
   expect(store.findTask(task.id)!.reason).toContain("ไม่มีการแก้ไข");
 });
 
-test("risky tool waits for the user and the answer reaches the agent", async () => {
-  const { p, task } = setup();
+test("without allow all, a risky tool waits for the user and the answer reaches the agent", async () => {
+  const { p, task } = setup("bugfix", undefined, { verify: false, allowAll: false });
   let reply: unknown;
   const run = new Run(task, p, {
     agent: fake(async (o) => {
@@ -148,7 +148,7 @@ test("risky tool waits for the user and the answer reaches the agent", async () 
 });
 
 test("stop ends the task as stopped", async () => {
-  const { p, task } = setup();
+  const { p, task } = setup("bugfix", undefined, { verify: false, allowAll: false });
   const run = new Run(task, p, { agent: fake(async (o) => { await o.onTool({ tool: "AskUserQuestion", input: {} }); throw new Error("killed"); }) });
   const finished = run.start();
   while (!run.questions.length) await Bun.sleep(10);
@@ -176,4 +176,105 @@ test("teams need one lead and a sane model name", () => {
 
 test("git.commit refuses a branch that is not a task branch", () => {
   expect(git.commit({ dir: ".", branch: "main" }, "t", "b")).rejects.toThrow("branch ของงาน");
+});
+
+const plan = (checks: string[] = []) => block({ action: "plan", stories: [{ title: "แก้ sum", accept: "sum(2,3) = 5" }], checks });
+/** หัวหน้าตอบตามลำดับ ลูกทีมทำตามที่กำหนด */
+function scripted(lead: string[], member: (o: AgentOptions, text: string) => string) {
+  const heard: string[] = [];
+  return { heard, agent: fake((o, text) => { if (o.role === "lead" || o.role === "orchestrator") { heard.push(text); return lead.shift() ?? done(); } return member(o, text); }) };
+}
+
+test("with allow all, ordinary tools run and unrecoverable ones are refused without asking", async () => {
+  const { p, task } = setup();
+  const replies: any[] = [];
+  const run = new Run(task, p, {
+    agent: fake(async (o) => {
+      for (const command of ["npm install zod", "git push -f origin main"]) replies.push(await o.onTool({ tool: "Bash", input: { command } }));
+      replies.push(await o.onTool({ tool: "AskUserQuestion", input: {} }));
+      return block({ action: "escalate", reason: "จบ" });
+    }),
+  });
+  await run.start();
+  expect(replies.map((r) => r.behavior)).toEqual(["allow", "deny", "deny"]);
+  expect(run.questions).toEqual([]);
+});
+
+test("a plan is followed straight away and failing checks send the work back", async () => {
+  const { p, task } = setup("dev", undefined, {});
+  let writes = 0;
+  const { heard, agent } = scripted(
+    [plan(["bun test"]), dispatch(["writer", "แก้"]), done(), dispatch(["writer", "แก้ใหม่"]), done()],
+    (o) => {
+      if (o.role === "verifier") return block({ pass: true, reason: "เทสต์ผ่าน" });
+      writeFileSync(join(o.cwd, "sum.js"), writes++ ? "export const sum = (a, b) => a + b;\n" : "export const sum = (a, b) => a * b;\n");
+      return "แก้แล้ว";
+    },
+  );
+  await new Run(task, p, { agent }).start();
+  expect(heard[1]).toContain("ไม่ต้องรออนุมัติ");
+  expect(heard[3]).toContain("คำสั่งตรวจ `bun test` ไม่ผ่าน");
+  expect(store.findTask(task.id)).toMatchObject({ status: "done", round: 2, plan: { checks: ["bun test"] } });
+});
+
+test("the reviewer can reject, and the task escalates without a PR after the limit", async () => {
+  const { p, task } = setup("dev", undefined, { finish: "pr", maxRounds: 2 });
+  let opened = 0;
+  const { agent } = scripted([plan(), dispatch(["writer", "แก้"]), done(), done()], (o) => {
+    if (o.role === "verifier") return block({ pass: false, reason: "ยังไม่มีหลักฐาน" });
+    fix(o.cwd);
+    return "แก้แล้ว";
+  });
+  await new Run(task, p, { agent, openPr: async () => { opened++; return "x"; } }).start();
+  expect(opened).toBe(0);
+  expect(store.findTask(task.id)!.reason).toContain("ยังไม่มีหลักฐาน");
+});
+
+test("a team with verify is asked for a plan first", async () => {
+  const { p, task } = setup("dev", undefined, {});
+  const { heard, agent } = scripted([dispatch(["writer", "แก้"]), plan(), dispatch(["writer", "แก้"]), done()], (o) => {
+    if (o.role === "verifier") return block({ pass: true, reason: "ok" });
+    fix(o.cwd);
+    return "แก้แล้ว";
+  });
+  await new Run(task, p, { agent }).start();
+  expect(heard[1]).toContain("ส่ง plan");
+  expect(store.findTask(task.id)!.status).toBe("done");
+});
+
+test("the lead may ask once during the interview round only", async () => {
+  const { p, task } = setup("solo", undefined, {});
+  store.updateTask(task.id, { interview: true });
+  const replies: string[] = [];
+  const run = new Run(store.findTask(task.id)!, p, {
+    agent: fake(async (o) => {
+      for (let i = 0; i < 2; i++) replies.push((await o.onTool({ tool: "AskUserQuestion", input: {} })).behavior);
+      return "เสร็จ";
+    }),
+  });
+  const finished = run.start();
+  while (!run.questions.length) await Bun.sleep(10);
+  run.answer(run.questions[0]!.id, { allow: true, answers: {} });
+  await finished;
+  expect(replies).toEqual(["allow", "deny"]);
+});
+
+test("a rate limit puts the task back in the queue and it resumes with the same session", async () => {
+  const { p, task } = setup("solo", undefined, {});
+  const seen: [string | undefined, string][] = [];
+  let limited = true;
+  const agent = fake((o, text) => {
+    seen.push([o.resume, text]);
+    if (limited) { limited = false; throw new RateLimited(Date.now() + 1000); }
+    return "เสร็จ";
+  });
+  await new Run(task, p, { agent }).start();
+  const paused = store.findTask(task.id)!;
+  expect(paused.status).toBe("queued");
+  expect(paused.waitUntil!).toBeGreaterThan(Date.now() + 30_000);
+  await new Run(paused, p, { agent }).start();
+  expect(seen[1]![0]).toBe("s-agent");
+  expect(seen[1]![1]).toContain("limit");
+  expect(store.findTask(task.id)).toMatchObject({ status: "done" });
+  expect(store.findTask(task.id)!.waitUntil).toBeUndefined();
 });

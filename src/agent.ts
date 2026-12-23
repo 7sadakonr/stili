@@ -11,6 +11,11 @@ export interface AgentOptions {
   onEvent: (e: AgentEvent) => void;
   onTool: (r: ToolRequest) => Promise<ToolReply>;
 }
+/** ติด limit ของบัญชี until เป็น null เมื่อรอไปก็ไม่หาย */
+export class RateLimited extends Error {
+  constructor(readonly until: number | null) { super("ติด limit การใช้งานของบัญชี claude"); }
+}
+
 export interface AgentLike {
   readonly busy: boolean;
   /** ถูกหยุดกลางรอบและรอข้อความถัดไป */
@@ -45,6 +50,7 @@ export class ClaudeAgent implements AgentLike {
   private seq = 0;
   private dead = false;
   private session: string | undefined;
+  private limit: { status?: string; resetsAt?: number; errorCode?: string } | null = null;
   busy = false;
   paused = false;
 
@@ -130,6 +136,7 @@ export class ClaudeAgent implements AgentLike {
         }
       }
     }
+    if (m.type === "rate_limit_event") this.limit = m.rate_limit_info;
     if (m.type === "result") this.finish(m);
   }
 
@@ -148,7 +155,10 @@ export class ClaudeAgent implements AgentLike {
       this.setBusy(false);
       if (!w) return;
       if (m.subtype === "success" && !m.is_error) w.resolve(String(m.result ?? ""));
-      else w.reject(new Error(`claude: ${m.result ?? m.subtype}`));
+      else if (this.limit?.status === "rejected") {
+        const at = this.limit.errorCode === "credits_required" ? undefined : this.limit.resetsAt;
+        w.reject(new RateLimited(at ? (at < 1e12 ? at * 1000 : at) : null));
+      } else w.reject(new Error(`claude: ${m.result ?? m.subtype}`));
     };
     // ข้อความแทรกอาจกลายเป็นอีกรอบ รอให้เงียบก่อนค่อยปิดงาน
     if (this.injected) this.settle = setTimeout(done, 3000);
@@ -157,6 +167,7 @@ export class ClaudeAgent implements AgentLike {
 
   private user(text: string) {
     this.paused = false;
+    this.limit = null;
     this.start();
     this.setBusy(true);
     this.send({ type: "user", message: { role: "user", content: text } });

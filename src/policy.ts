@@ -1,5 +1,6 @@
 import { existsSync, realpathSync } from "node:fs";
 import { dirname, resolve, sep, basename, join, relative } from "node:path";
+import { blockedCommand } from "./guard";
 import type { Place } from "./store";
 
 export type Decision = "allow" | "ask" | "deny";
@@ -39,8 +40,24 @@ export function safeCommand(command: string, place: Place = "worktree"): boolean
   });
 }
 
-export function decide(tool: string, input: any, ctx: { root: string; canEdit: boolean; place: Place }): Decision {
+export interface Context { root: string; canEdit: boolean; place: Place; allowAll?: boolean }
+
+/** เหตุผลที่ปฏิเสธ หรือ null ใช้ตอน allow all */
+export function refusal(tool: string, input: any, ctx: Context): string | null {
+  if (tool === "Bash") return blockedCommand(String(input?.command ?? ""), ctx);
+  if (tool === "Edit" || tool === "Write" || tool === "NotebookEdit") {
+    if (!ctx.canEdit) return "บทบาทนี้ไม่มีสิทธิ์แก้ไฟล์";
+    const path: unknown = input?.file_path ?? input?.notebook_path;
+    if (typeof path !== "string" || !inside(ctx.root, path)) return "เขียนนอกโฟลเดอร์งาน";
+    const rel = relative(real(resolve(ctx.root)), real(resolve(ctx.root, path)));
+    return /(^|\/)(\.git|\.stili)(\/|$)|(^|\/)\.claude\/settings/.test(rel) ? "ไฟล์ของ git, stili หรือการตั้งค่าสิทธิ์" : null;
+  }
+  return null;
+}
+
+export function decide(tool: string, input: any, ctx: Context): Decision {
   if (tool === "AskUserQuestion") return "ask";
+  if (ctx.allowAll) return refusal(tool, input, ctx) ? "deny" : "allow";
   if (tool === "Bash") return safeCommand(String(input?.command ?? ""), ctx.place) ? "allow" : "ask";
   const path: unknown = input?.file_path ?? input?.notebook_path ?? input?.path;
   if (tool === "Read" || tool === "Grep" || tool === "Glob")

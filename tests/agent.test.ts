@@ -12,6 +12,11 @@ for await (const line of console) {
   const m = JSON.parse(line);
   if (m.type === "user") {
     if (m.message.content === "hang") { out({ type: "assistant", message: { content: [{ type: "text", text: "คิดอยู่" }] } }); continue; }
+    if (m.message.content === "limit") {
+      out({ type: "rate_limit_event", rate_limit_info: { status: "rejected", resetsAt: 2000000000 } });
+      out({ type: "result", subtype: "success", is_error: true, result: "usage limit" });
+      continue;
+    }
     out({ type: "control_request", request_id: "r1", request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: "ls" } } });
   }
   if (m.type === "control_response") out({ type: "result", subtype: "success", session_id: "sess-1", result: "got " + m.response.response.behavior + " " + process.argv.slice(2).includes("--resume") + " " + process.env.STILI_AGENT });
@@ -80,4 +85,10 @@ test("claudeConfigDir in config.json overrides the inherited CLAUDE_CONFIG_DIR",
       else process.env[k] = v;
     }
   }
+});
+
+test("a rejected rate limit is reported with its reset time", async () => {
+  const a = agent();
+  await expect(a.ask("limit")).rejects.toMatchObject({ until: 2000000000_000 });
+  a.kill();
 });

@@ -4,7 +4,7 @@ const STATE_CLASS = { busy: "ok", waiting: "warn", paused: "warn" };
 const TASK_MARK = { queued: "รอคิว", running: "กำลังทำ", done: "เสร็จ", pr: "เปิด PR แล้ว", escalated: "ต้องให้คนดู", stopped: "หยุด" };
 const SESSION_TH = { busy: "กำลังทำ", idle: "ว่าง", waiting: "รอคุณตอบ" };
 
-let S = { projects: [], teams: [], tasks: [], running: {}, terminals: { sessions: [], questions: [] } };
+let S = { projects: [], teams: [], roles: [], tasks: [], running: {}, terminals: { sessions: [], questions: [] } };
 let view = "tasks";
 let selected = null;
 let logs = [];
@@ -30,6 +30,8 @@ async function post(path, body) {
   return r.ok;
 }
 
+const clock = (ms) => new Date(ms).toLocaleTimeString("th-TH", { hour: "2-digit", minute: "2-digit" });
+const mark = (t) => (t.status === "queued" && t.waitUntil ? `รอ limit ถึง ${clock(t.waitUntil)}` : TASK_MARK[t.status]);
 const projectName = (id) => S.projects.find((p) => p.id === id)?.name ?? "";
 const visible = () => S.tasks.filter((t) => !$("project").value || t.projectId === $("project").value);
 const current = () => S.tasks.find((x) => x.id === selected);
@@ -107,7 +109,7 @@ function card(t) {
   const waiting = S.running[t.id]?.questions.length;
   return h("button", { className: `task ${t.status}${t.id === selected ? " sel" : ""}`, onclick: () => open(t.id) },
     t.title,
-    h("span", { className: "m" }, `${t.team.name} · ${projectName(t.projectId)} · ${TASK_MARK[t.status]}`),
+    h("span", { className: "m" }, `${t.team.name} · ${projectName(t.projectId)} · ${mark(t)}`),
     waiting ? h("span", { className: "m warn" }, `รอคุณตอบ ${waiting} ข้อ`) : null);
 }
 
@@ -146,7 +148,7 @@ function renderTasks() {
 
 let headKey = "";
 function renderHead(t) {
-  const key = JSON.stringify([t.id, t.status, t.reason, t.prUrl, t.ws, t.round]);
+  const key = JSON.stringify([t.id, t.status, t.reason, t.prUrl, t.ws, t.round, t.plan, t.waitUntil]);
   if (key === headKey) return;
   headKey = key;
   const safeUrl = t.prUrl?.startsWith("https://") ? t.prUrl : null;
@@ -155,10 +157,13 @@ function renderHead(t) {
   const active = t.status === "running" || t.status === "queued";
   $("head").replaceChildren(...[
     h("h2", {}, t.title),
-    h("span", { className: "m" }, `${TASK_MARK[t.status]} · ${projectName(t.projectId)} · ${where}${rounds}`),
+    h("span", { className: "m" }, `${mark(t)} · ${projectName(t.projectId)} · ${where}${rounds}${t.team.allowAll !== false ? " · allow all" : ""}`),
     safeUrl ? h("a", { href: safeUrl, target: "_blank", rel: "noopener noreferrer" }, "เปิด PR ใน GitHub") : null,
     t.reason ? h("p", { className: "bad" }, t.reason) : null,
     t.body ? h("details", {}, h("summary", {}, "รายละเอียดงาน"), h("pre", {}, t.body)) : null,
+    t.plan ? h("details", { open: t.status === "running" }, h("summary", {}, `แผน (${t.plan.stories.length})`),
+      h("ol", {}, t.plan.stories.map((s) => h("li", {}, s.title, h("span", { className: "m" }, `เกณฑ์ผ่าน: ${s.accept}`)))),
+      t.plan.checks.length ? h("pre", {}, t.plan.checks.join("\n")) : null) : null,
     h("div", { className: "row" },
       active
         ? h("button", { onclick: () => post("/api/stop", { taskId: t.id }) }, "หยุดงาน")
@@ -174,6 +179,7 @@ function readable(text, members) {
     try {
       const v = JSON.parse(raw);
       const name = (to) => members.find((m) => m.id === to || m.name === to)?.name ?? to;
+      if (v.action === "plan") return `☰ แผน:\n${v.stories.map((x, i) => `${i + 1}. ${x.title}`).join("\n")}`;
       if (v.action === "dispatch") return v.tasks.map((x) => `→ ส่งให้ ${name(x.to)}: ${x.instructions}`).join("\n");
       if (v.action === "done") return `✓ ปิดงาน: ${v.summary}`;
       if (v.action === "escalate") return `! ส่งให้คนดู: ${v.reason}`;
@@ -324,7 +330,7 @@ $("addTask").onclick = () => {
 $("taskDialog").onclose = async () => {
   if ($("taskDialog").returnValue !== "ok") return;
   const r = await send("/api/tasks", {
-    projectId: $("taskProject").value, teamId: $("taskTeam").value, title: $("taskTitle").value, body: $("taskBody").value,
+    projectId: $("taskProject").value, teamId: $("taskTeam").value, title: $("taskTitle").value, body: $("taskBody").value, interview: $("taskInterview").checked,
     place: $("placeFolder").checked ? "folder" : "worktree",
   });
   fail(r.error);
@@ -355,6 +361,7 @@ function memberFields(m, i) {
     h("label", {}, "หน้าที่", bind("prompt", h("textarea", { value: m.prompt, rows: 3 }))),
     h("div", { className: "row" },
       h("label", { className: "inline" }, bind("canEdit", h("input", { type: "checkbox", checked: m.canEdit }), "onchange", (x) => x.checked), "แก้ไฟล์ได้"),
+      h("label", { className: "inline" }, bind("reviewer", h("input", { type: "checkbox", checked: !!m.reviewer }), "onchange", (x) => x.checked), "ผู้ตรวจ"),
       h("label", { className: "inline" }, h("input", { type: "radio", name: "lead", checked: m.lead, onchange: () => draft.members.forEach((x) => (x.lead = x === m)) }), "หัวหน้า"),
       h("span", { className: "sp" }),
       h("button", { type: "button", onclick: () => { draft.members = draft.members.filter((x) => x !== m); if (m.lead && draft.members[0]) draft.members[0].lead = true; renderDraft(); } }, "ลบสมาชิก")));
@@ -365,7 +372,10 @@ function renderDraft() {
   $("teamFinish").value = draft.finish;
   $("teamRounds").value = draft.maxRounds;
   $("teamMinutes").value = draft.maxMinutes;
+  $("teamAllow").checked = draft.allowAll !== false;
+  $("teamVerify").checked = !!draft.verify;
   $("teamMembers").replaceChildren(...draft.members.map(memberFields));
+  options([["", "+ สมาชิกจากบทบาท"], ...S.roles.map((r) => [r.name, `${r.name} (${r.model})`])], "")($("addRole"));
   $("teamDelete").hidden = !draft.id;
   $("teamDelete").textContent = "ลบทีม";
   confirmDelete = false;
@@ -373,7 +383,7 @@ function renderDraft() {
 
 function pickTeam(id) {
   const found = S.teams.find((t) => t.id === id);
-  draft = found ? structuredClone(found) : { name: "", finish: "branch", maxRounds: 3, maxMinutes: 30, members: [{ name: "Agent", model: "sonnet", prompt: "", canEdit: true, lead: true }] };
+  draft = found ? structuredClone(found) : { name: "", finish: "branch", maxRounds: 3, maxMinutes: 30, allowAll: true, verify: false, members: [{ name: "Agent", model: "sonnet", prompt: "", canEdit: true, lead: true }] };
   options([...S.teams.map((t) => [t.id, t.name]), ["", "+ ทีมใหม่"]], found?.id ?? "")($("teamPick"));
   $("teamError").textContent = "";
   renderDraft();
@@ -386,6 +396,16 @@ for (const [id, key] of [["teamName", "name"], ["teamFinish", "finish"], ["teamR
   $(id).onchange = () => (draft[key] = $(id).value);
 $("addMember").onclick = () => {
   draft.members.push({ name: `สมาชิก ${draft.members.length + 1}`, model: "sonnet", prompt: "", canEdit: false, lead: !draft.members.length });
+  renderDraft();
+};
+$("teamAllow").onchange = () => (draft.allowAll = $("teamAllow").checked);
+$("teamVerify").onchange = () => (draft.verify = $("teamVerify").checked);
+$("addRole").onchange = () => {
+  const role = S.roles.find((r) => r.name === $("addRole").value);
+  if (!role) return;
+  let name = role.name;
+  for (let n = 2; draft.members.some((m) => m.name === name); n++) name = `${role.name} ${n}`;
+  draft.members.push({ ...role, name, lead: !draft.members.length });
   renderDraft();
 };
 $("teamForm").onsubmit = async (e) => {

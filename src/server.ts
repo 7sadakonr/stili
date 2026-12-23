@@ -66,7 +66,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
 
   function tick() {
     const max = store.config().maxTasks;
-    for (const task of store.allTasks().filter((t) => t.status === "queued")) {
+    for (const task of store.allTasks().filter((t) => t.status === "queued" && !(t.waitUntil! > Date.now()))) {
       if (live.size >= max) return;
       if (live.has(task.id)) continue;
       // โฟลเดอร์จริงแก้ได้ทีละงาน
@@ -89,6 +89,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
   const state = () => ({
     projects: store.projects(),
     teams: teams.teams(),
+    roles: teams.ROLES,
     tasks: store.allTasks(),
     running: Object.fromEntries([...live].map(([id, l]) => [id, { agents: l.run.states(), questions: l.run.questions }])),
     terminals: { sessions: terminals.view(), questions: terminals.questions },
@@ -118,7 +119,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       const team = teams.team(String(body.teamId ?? ""));
       if (!p || !team) return json({ error: "ไม่พบโปรเจกต์หรือทีม" }, 404);
       const t = store.addTask(p, {
-        title: String(body.title ?? ""), body: String(body.body ?? ""), source: "web", team,
+        title: String(body.title ?? ""), body: String(body.body ?? ""), source: "web", team, interview: !!body.interview,
         place: body.place === "folder" ? "folder" : body.place === "worktree" ? "worktree" : undefined,
       });
       tick();
@@ -135,12 +136,12 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     const run = live.get(task.id)?.run;
     if (path === "/api/stop") {
       if (run) run.stop();
-      else if (task.status === "queued") store.updateTask(task.id, { status: "stopped", reason: "ผู้ใช้สั่งหยุด" });
+      else if (task.status === "queued") store.updateTask(task.id, { status: "stopped", reason: "ผู้ใช้สั่งหยุด", waitUntil: undefined, followup: undefined });
       return ok();
     }
     if (path === "/api/requeue") {
       if (run) return json({ error: "งานกำลังรัน" }, 409);
-      store.updateTask(task.id, { status: "queued", reason: undefined, sessions: {}, followup: undefined });
+      store.updateTask(task.id, { status: "queued", reason: undefined, sessions: {}, followup: undefined, waitUntil: undefined, plan: undefined });
       tick();
       return ok();
     }

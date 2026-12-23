@@ -112,3 +112,22 @@ test("the hook command stays silent when no server is running", () => {
   const r = run();
   expect([r.exitCode, r.stdout.toString(), r.stderr.toString()]).toEqual([0, "", ""]);
 });
+
+test("opening claude in a repo starts the server, adds the project and shows the link", async () => {
+  const { repo } = sandbox();
+  const hook = (event: string, env: Record<string, string> = {}) => Bun.spawnSync([process.execPath, join(import.meta.dir, "..", "bin", "stili.ts"), "hook"], {
+    env: { ...process.env, STILI_AGENT: "", STILI_PORT: "0", CLAUDE_CODE_ENTRYPOINT: "cli", ...env },
+    stdin: Buffer.from(JSON.stringify({ hook_event_name: event, session_id: "s1", cwd: repo, source: "startup" })),
+  }).stdout.toString();
+  try {
+    expect(hook("SessionStart", { CLAUDE_CODE_ENTRYPOINT: "sdk-cli" })).toBe("");
+    expect(store.projects()).toEqual([]);
+    const out = JSON.parse(hook("SessionStart"));
+    expect(out.systemMessage).toContain(`token=${store.token()}`);
+    expect(store.projects().map((p) => p.name)).toEqual(["repo"]);
+    store.saveConfig({ autoStart: false });
+  } finally {
+    const info = store.readJson<{ pid: number } | null>(join(store.home(), "server.json"), null);
+    if (info) process.kill(info.pid, "SIGTERM");
+  }
+});

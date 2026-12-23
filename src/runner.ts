@@ -1,12 +1,14 @@
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ClaudeAgent, type AgentEvent, type AgentLike, type AgentOptions, type ToolReply, type ToolRequest } from "./agent";
+import { ClaudeAgent, RateLimited, childEnv, type AgentEvent, type AgentLike, type AgentOptions, type ToolReply, type ToolRequest } from "./agent";
 import * as git from "./git";
-import { decide } from "./policy";
-import { intro, system } from "./prompts";
+import { blockedCommand } from "./guard";
+import { decide, refusal, safeCommand } from "./policy";
+import { INTERVIEW, intro, review, system } from "./prompts";
 import * as store from "./store";
 import type { Member } from "./teams";
-import { parseVerdict, type Verdict } from "./verdict";
+import { parseReview, parseVerdict, type Verdict } from "./verdict";
 
 export interface Pending { id: string; taskId: string; role: string; tool: string; input: any }
 export interface Deps {
@@ -18,7 +20,8 @@ export interface Deps {
 const defaults: Deps = { agent: (o) => new ClaudeAgent(o), prepare: git.prepare, openPr: git.openPr, emit: () => {} };
 
 export type AgentState = "busy" | "idle" | "waiting" | "paused";
-const MAX_STEPS = 12;
+const CHECK_TIMEOUT_MS = 10 * 60_000;
+const CONTINUE = "การใช้งานติด limit จึงพักไป ตอนนี้ใช้ได้แล้ว ทำงานต่อจากที่ค้างไว้";
 
 /** รันงานหนึ่งงาน: หัวหน้าทีมตัดสิน server ส่งงานให้ลูกทีมพร้อมกัน จบตามที่ทีมตั้งไว้ */
 export class Run {
@@ -29,6 +32,11 @@ export class Run {
   private seq = 0;
   private deps: Deps;
   private ws: store.Workspace | null = null;
+  private canAsk = false;
+  private edited = false;
+  private failures = 0;
+  private lastFailure = "";
+  private checking: ReturnType<typeof Bun.spawn> | null = null;
 
   constructor(readonly task: store.Task, readonly project: store.Project, deps: Partial<Deps> = {}) {
     this.deps = { ...defaults, ...deps };
@@ -63,7 +71,7 @@ export class Run {
       const m = this.member(id)!;
       a = this.deps.agent({
         role: id, cwd: this.ws!.dir, model: m.model, compact: store.config().compact,
-        system: system(m, this.members, this.task.place), resume: this.task.sessions[id],
+        system: system(m, this.task.team, this.task.place), resume: this.task.sessions[id],
         onSession: (sid) => this.update({ sessions: { ...this.task.sessions, [id]: sid } }),
         onEvent: (e) => this.log(e),
         onTool: (r) => this.tool(m, r),
@@ -74,9 +82,19 @@ export class Run {
   }
 
   private tool(m: Member, { tool, input }: ToolRequest): Promise<ToolReply> {
-    const d = decide(tool, input, { root: this.ws!.dir, canEdit: m.canEdit, place: this.task.place });
+    const allowAll = this.task.team.allowAll !== false;
+    const ctx = { root: this.ws!.dir, canEdit: m.canEdit, place: this.task.place, allowAll };
+    const d = decide(tool, input, ctx);
     if (d === "allow") return Promise.resolve({ behavior: "allow", updatedInput: input });
-    if (d === "deny") return Promise.resolve({ behavior: "deny", message: "บทบาทนี้ไม่มีสิทธิ์แก้ไฟล์" });
+    if (d === "deny") {
+      const why = (allowAll && refusal(tool, input, ctx)) || "บทบาทนี้ไม่มีสิทธิ์แก้ไฟล์";
+      this.log({ role: m.id, kind: "output", text: `stili ปฏิเสธ: ${why}` });
+      return Promise.resolve({ behavior: "deny", message: `stili ปฏิเสธ: ${why}` });
+    }
+    if (tool === "AskUserQuestion" && allowAll) {
+      if (!(m.lead && this.canAsk)) return Promise.resolve({ behavior: "deny", message: "ไม่มีคนรอตอบ ตัดสินใจเองแล้วบอกสมมติฐานในรายงาน" });
+      this.canAsk = false;
+    }
     return new Promise((resolve) => {
       const id = `${this.task.id}-${++this.seq}`;
       this.pending.set(id, { id, taskId: this.task.id, role: m.id, tool, input, resolve });
@@ -108,6 +126,7 @@ export class Run {
   }
   stop(reason = "ผู้ใช้สั่งหยุด") {
     this.stopped ??= reason;
+    this.checking?.kill();
     for (const p of this.questions) this.answer(p.id, { allow: false, message: reason });
     for (const a of this.agents.values()) a.kill();
   }
@@ -140,11 +159,51 @@ export class Run {
     );
   }
 
-  /** ปิดงานที่ผ่านแล้ว: commit หรือเปิด PR ตามทีม ส่วนโฟลเดอร์จริงปล่อยไว้ให้ผู้ใช้ */
-  private async deliver(title: string, summary: string, byLead = true) {
+  private async idle() {
     // ข้อความที่ผู้ใช้สั่งลูกทีมตรง ๆ อาจยังทำอยู่
     while (!this.stopped && [...this.agents.values()].some((a) => a.busy)) await Bun.sleep(100);
     if (this.stopped) throw new Error(this.stopped);
+  }
+
+  /** รันคำสั่งตรวจเอง ไม่เชื่อรายงานของ agent */
+  private async runCheck(command: string): Promise<{ ok: boolean; output: string }> {
+    const file = join(tmpdir(), `stili-check-${this.task.id}.log`);
+    const out = Bun.file(file);
+    await Bun.write(out, "");
+    const p = (this.checking = Bun.spawn(["sh", "-c", `{ ${command}\n} 2>&1`], {
+      cwd: this.ws!.dir, env: childEnv(), stdin: "ignore", stdout: out, stderr: "ignore", timeout: CHECK_TIMEOUT_MS,
+    }));
+    const code = await p.exited;
+    this.checking = null;
+    const output = readFileSync(file, "utf8").slice(-2000);
+    rmSync(file, { force: true });
+    if (this.stopped) throw new Error(this.stopped);
+    return { ok: code === 0, output };
+  }
+
+  /** คืนข้อความบอกว่าไม่ผ่านเพราะอะไร หรือ null ถ้าผ่าน */
+  private async verify(summary: string): Promise<string | null> {
+    await this.idle();
+    const allowAll = this.task.team.allowAll !== false;
+    for (const command of this.task.plan?.checks ?? []) {
+      const why = allowAll ? blockedCommand(command, { root: this.ws!.dir, place: this.task.place }) : safeCommand(command, this.task.place) ? null : "ไม่ใช่คำสั่งเทสต์หรือ build";
+      if (why) { this.note(`ข้ามคำสั่งตรวจ ${command}: ${why}`); continue; }
+      const r = await this.runCheck(command);
+      this.note(`ตรวจ: ${command} → ${r.ok ? "ผ่าน" : "ไม่ผ่าน"}`);
+      if (!r.ok) return `คำสั่งตรวจ \`${command}\` ไม่ผ่าน:\n${r.output}`;
+    }
+    for (const m of this.members.filter((x) => x.reviewer && !x.lead)) {
+      const verdict = parseReview(await this.turn(m.id, review(this.task, summary)))
+        ?? parseReview(await this.turn(m.id, 'จบคำตอบด้วยบล็อก ```json {"pass":true|false,"reason":"..."}'));
+      this.note(`${m.name}: ${verdict?.pass ? "ผ่าน" : "ไม่ผ่าน"}`);
+      if (!verdict?.pass) return `${m.name} ไม่ให้ผ่าน: ${verdict?.reason || "ไม่ได้ให้ผลตรวจ"}`;
+    }
+    return null;
+  }
+
+  /** ปิดงานที่ผ่านแล้ว: commit หรือเปิด PR ตามทีม ส่วนโฟลเดอร์จริงปล่อยไว้ให้ผู้ใช้ */
+  private async deliver(title: string, summary: string, byLead = true) {
+    await this.idle();
     if (this.task.place === "folder") return this.finish("done");
     // คุยกับลูกทีมตรง ๆ หัวหน้ายังไม่ได้ตรวจ จึงไม่เปิด PR ใหม่
     if (this.task.prUrl || (byLead && this.task.team.finish === "pr")) {
@@ -169,7 +228,7 @@ export class Run {
       try {
         return `## ${name} (${id}) รายงาน\n${await this.turn(id, list.join("\n\n"))}`;
       } catch (e) {
-        if (this.stopped) throw e;
+        if (this.stopped || e instanceof RateLimited) throw e;
         this.agents.get(id)?.kill();
         this.agents.delete(id);
         return `## ${name} (${id}) ทำงานล้มเหลว\n${(e as Error).message}`;
@@ -181,27 +240,50 @@ export class Run {
 
   /** หัวหน้าสั่งงานวนไปจนกว่าจะ done หรือ escalate */
   private async teamLoop(first: string) {
-    const { maxRounds } = this.task.team;
+    const { maxRounds, verify } = this.task.team;
+    const maxSteps = maxRounds * 3 + 4;
     let next = first;
     let badReplies = 0;
-    for (let step = 0; step < MAX_STEPS; step++) {
-      const v = parseVerdict(await this.turn(this.lead.id, next));
+    let askedPlan = false;
+    for (let step = 0; step < maxSteps; step++) {
+      const reply = await this.turn(this.lead.id, next);
+      this.canAsk = false;
+      const v = parseVerdict(reply);
       if (!v) {
         if (++badReplies > 1) return this.finish("escalated", { reason: `${this.lead.name} ตอบผิดรูปแบบ` });
         next = "อ่านคำสั่งไม่ได้ จบคำตอบด้วยบล็อก ```json ตามรูปแบบที่กำหนด";
         continue;
       }
       if (v.action === "escalate") return this.finish("escalated", { reason: v.reason });
-      if (v.action === "done") return this.deliver(v.title, v.summary);
+      if (v.action === "plan") {
+        this.update({ plan: { stories: v.stories, checks: v.checks } });
+        next = "รับแผนแล้ว ทำต่อได้เลย ไม่ต้องรออนุมัติ";
+        continue;
+      }
+      if (verify && !this.task.plan && !askedPlan && this.edited === false) {
+        askedPlan = true;
+        next = "ส่ง plan พร้อมเกณฑ์ผ่านและ checks ก่อน";
+        continue;
+      }
+      if (v.action === "done") {
+        const failed = verify && this.edited ? await this.verify(v.summary) : null;
+        if (!failed) return this.deliver(v.title, v.summary);
+        this.lastFailure = failed;
+        if (++this.failures >= maxRounds) return this.finish("escalated", { reason: `ตรวจไม่ผ่าน ${maxRounds} ครั้ง\n${failed.slice(0, 500)}` });
+        next = `${failed}\n\nแก้ให้ผ่าน`;
+        continue;
+      }
       // นับรอบเฉพาะตอนมีคนแก้ไฟล์ การปรึกษาอย่างเดียวไม่นับ
       const edits = v.tasks.some((t) => this.member(t.to)?.canEdit);
       if (edits) {
-        if (this.task.round >= maxRounds) return this.finish("escalated", { reason: `ทำครบ ${maxRounds} รอบแล้วยังไม่ผ่าน` });
+        this.edited = true;
+        if (this.task.round >= maxRounds)
+          return this.finish("escalated", { reason: `ทำครบ ${maxRounds} รอบแล้วยังไม่ผ่าน${this.lastFailure ? `\n${this.lastFailure.slice(0, 500)}` : ""}` });
         this.update({ round: this.task.round + 1 });
       }
       next = `${await this.dispatch(v)}\n\nตรวจผลด้วยตัวเอง`;
     }
-    this.finish("escalated", { reason: `เกิน ${MAX_STEPS} ขั้นโดยยังไม่จบ` });
+    this.finish("escalated", { reason: `เกิน ${maxSteps} ขั้นโดยยังไม่จบ` });
   }
 
   async start(tickMs = 1000): Promise<void> {
@@ -211,28 +293,43 @@ export class Run {
       if (this.pending.size === 0 && ![...this.agents.values()].some((a) => a.paused)) this.activeMs += tickMs;
       if (this.activeMs >= maxMinutes * 60_000) this.stop(`เกินเพดาน ${maxMinutes} นาที`);
     }, tickMs);
+    const followup = this.task.followup;
+    const resumed = !!followup?.resume;
+    let target = this.lead;
     try {
-      const followup = this.task.followup;
-      this.update({ status: "running", reason: undefined, followup: undefined, round: 0 });
+      this.update({ status: "running", reason: undefined, followup: undefined, waitUntil: undefined, round: resumed ? this.task.round : 0 });
       this.ws = await this.deps.prepare(this.project, this.task);
       this.update({ ws: this.ws });
 
       const solo = this.members.length === 1;
-      const target = this.member(followup?.member ?? "") ?? this.lead;
+      target = this.member(followup?.member ?? "") ?? this.lead;
       const said = followup?.text;
-      if (said) this.log({ role: target.id, kind: "user", text: said });
+      if (said && !resumed) this.log({ role: target.id, kind: "user", text: said });
       // คุยต่อโดยไม่มี session เดิม ต้องเล่างานให้ฟังใหม่
-      const first = !said ? intro(this.task, store.memory(this.project))
+      let first = !said ? intro(this.task, store.memory(this.project))
         : this.task.sessions[target.id] ? said
         : `${intro(this.task, store.memory(this.project))}\n\n# ข้อความจากผู้ใช้\n${said}`;
+      this.canAsk = !said && !!this.task.interview;
+      if (this.canAsk) first = `${first}\n\n${INTERVIEW}`;
+      // งานที่พักกลางทางอาจแก้ไฟล์ไปแล้ว ต้องตรวจก่อนจบ
+      this.edited = resumed || target.canEdit;
+      if (!resumed && !said) this.update({ plan: undefined });
 
       if (solo || !target.lead) {
         const reply = await this.turn(target.id, first);
         await this.deliver(this.task.title, reply.slice(0, 2000), target.lead);
       } else await this.teamLoop(first);
     } catch (e) {
-      const byUser = this.stopped === "ผู้ใช้สั่งหยุด";
-      this.finish(byUser ? "stopped" : "escalated", { reason: this.stopped ?? (e as Error).message });
+      if (e instanceof RateLimited && e.until && !this.stopped) {
+        const until = e.until + 60_000;
+        // ข้อความของผู้ใช้ที่ยังไม่ถึง agent ต้องส่งใหม่ ไม่ใช่ทิ้ง
+        const keep = followup && !resumed && !this.task.sessions[target.id] ? followup : { member: target.id, text: CONTINUE, resume: true };
+        this.note(`ติด limit จะทำต่อเองเวลา ${new Date(until).toLocaleTimeString("th-TH", { hour: "2-digit", minute: "2-digit" })}`);
+        this.update({ status: "queued", waitUntil: until, followup: keep });
+      } else {
+        const byUser = this.stopped === "ผู้ใช้สั่งหยุด";
+        this.finish(byUser ? "stopped" : "escalated", { reason: this.stopped ?? (e as Error).message });
+      }
     } finally {
       clearInterval(timer);
       for (const a of this.agents.values()) a.kill();

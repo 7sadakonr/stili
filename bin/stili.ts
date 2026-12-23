@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { openSync, mkdirSync, unlinkSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import * as store from "../src/store";
 
 const serverFile = () => join(store.home(), "server.json");
@@ -17,26 +17,54 @@ async function alive(): Promise<Info | null> {
 const link = (i: Info) => `http://127.0.0.1:${i.port}/?token=${i.token}`;
 const flag = (args: string[], name: string) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
 
+/** เปิด server เบื้องหลังถ้ายังไม่เปิด */
+async function ensureServer(extra: string[] = []): Promise<Info> {
+  let info = await alive();
+  if (info) return info;
+  mkdirSync(store.home(), { recursive: true });
+  const log = openSync(join(store.home(), "server.log"), "a");
+  Bun.spawn([process.execPath, import.meta.path, "serve", ...extra], { stdio: ["ignore", log, log], detached: true }).unref();
+  for (let i = 0; i < 50 && !info; i++) { await Bun.sleep(100); info = await alive(); }
+  if (!info) throw new Error(`เปิด server ไม่สำเร็จ ดู ${join(store.home(), "server.log")}`);
+  return info;
+}
+
+/** เปิด claude ในโฟลเดอร์ไหน เพิ่ม repo หลักของมันเป็นโปรเจกต์ (worktree ไม่นับเป็นโปรเจกต์ใหม่) */
+function addRepo(cwd: string) {
+  const r = Bun.spawnSync(["git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  const common = r.success ? r.stdout.toString().trim() : "";
+  if (!common) return;
+  store.addProject(common.endsWith("/.git") ? dirname(common) : cwd, { gitOnly: true });
+}
+
 /** hook ของ Claude Code: ส่งเหตุการณ์ให้ server ทุกความผิดพลาดต้องเงียบ terminal ต้องทำงานต่อได้ */
 async function hook() {
   // agent ของ stili เองและการรันแบบไม่โต้ตอบไม่ต้องเชื่อม
   if (process.env.STILI_AGENT || process.env.CLAUDE_CODE_ENTRYPOINT?.startsWith("sdk")) return;
-  const info = store.readJson<Info | null>(serverFile(), null);
-  if (!info) return;
   const i = JSON.parse(await Bun.stdin.text());
+  let info = store.readJson<Info | null>(serverFile(), null);
+  const starting = i.hook_event_name === "SessionStart" && store.config().autoStart;
+  if (starting) {
+    store.rememberConfigDir(process.env.CLAUDE_CONFIG_DIR ?? "");
+    try { if (i.cwd) addRepo(i.cwd); } catch {}
+    info = await ensureServer();
+  }
+  if (!info) return;
   const res = await fetch(`http://127.0.0.1:${info.port}/api/hook`, {
     method: "POST",
     headers: { authorization: `Bearer ${info.token}`, "content-type": "application/json" },
     // ส่งเฉพาะที่ใช้ ผลของ tool อาจใหญ่มาก
     body: JSON.stringify({
       hook_event_name: i.hook_event_name, session_id: i.session_id, cwd: i.cwd, agent_id: i.agent_id,
-      tool_name: i.tool_name, tool_input: i.tool_input, last_assistant_message: i.last_assistant_message?.slice(0, 300),
+      source: i.source, tool_name: i.tool_name, tool_input: i.tool_input, last_assistant_message: i.last_assistant_message?.slice(0, 300),
       config_dir: process.env.CLAUDE_CONFIG_DIR ?? "",
     }),
     signal: AbortSignal.timeout(i.hook_event_name === "PermissionRequest" ? 3_500_000 : 4000),
     timeout: false,
   } as RequestInit);
-  const { output } = (await res.json()) as { output?: object | null };
+  let { output } = (await res.json()) as { output?: object | null };
+  // systemMessage แสดงให้ผู้ใช้เห็นโดยไม่เข้า context ของ model ลิงก์มี token
+  if (starting && i.source === "startup") output = { ...output, systemMessage: `stili: ${link(info)}` };
   if (output) console.log(JSON.stringify(output));
 }
 
@@ -45,7 +73,7 @@ async function main([cmd, ...args]: string[]) {
     await hook().catch(() => {});
   } else if (cmd === "serve") {
     const { createServer } = await import("../src/server");
-    const info = { pid: process.pid, port: Number(flag(args, "--port") ?? process.env.STILI_PORT ?? 4777), token: crypto.randomUUID().replaceAll("-", "") };
+    const info = { pid: process.pid, port: Number(flag(args, "--port") ?? process.env.STILI_PORT ?? 4777), token: store.token() };
     const s = createServer(info);
     store.writeJson(serverFile(), { ...info, port: s.port });
     console.log(link({ ...info, port: s.port }));
@@ -54,14 +82,7 @@ async function main([cmd, ...args]: string[]) {
     store.rememberConfigDir(process.env.CLAUDE_CONFIG_DIR ?? "");
     try { console.log(`เพิ่มโปรเจกต์: ${store.addProject(process.cwd(), { gitOnly: true }).name}`); }
     catch { console.log("โฟลเดอร์นี้ไม่ใช่ git repo เพิ่มโปรเจกต์จากหน้าเว็บได้"); }
-    let info = await alive();
-    if (!info) {
-      mkdirSync(store.home(), { recursive: true });
-      const log = openSync(join(store.home(), "server.log"), "a");
-      Bun.spawn([process.execPath, import.meta.path, "serve", ...args.filter((a) => a !== "--no-browser")], { stdio: ["ignore", log, log], detached: true }).unref();
-      for (let i = 0; i < 50 && !info; i++) { await Bun.sleep(100); info = await alive(); }
-      if (!info) throw new Error(`เปิด server ไม่สำเร็จ ดู ${join(store.home(), "server.log")}`);
-    }
+    const info = await ensureServer(args.filter((a) => a !== "--no-browser"));
     console.log(link(info));
     if (!args.includes("--no-browser")) Bun.spawn([process.platform === "darwin" ? "open" : "xdg-open", link(info)]);
   } else if (cmd === "run") {

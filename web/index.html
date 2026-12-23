@@ -58,6 +58,7 @@
       <label class="inline"><input type="radio" name="place" value="worktree" id="placeTree" checked> worktree แยก</label>
       <label class="inline"><input type="radio" name="place" value="folder" id="placeFolder"> โฟลเดอร์จริง</label>
     </fieldset>
+    <label class="inline"><input type="checkbox" id="taskInterview"> ถามก่อนเริ่ม ถ้างานยังกำกวม</label>
     <menu><button value="cancel" formnovalidate>ยกเลิก</button><button value="ok" class="pri">สั่งงาน</button></menu>
   </form>
 </dialog>
@@ -80,8 +81,13 @@
       <label>จำนวนรอบสูงสุด<input id="teamRounds" type="number" min="1" max="10"></label>
       <label>เวลาสูงสุด (นาที)<input id="teamMinutes" type="number" min="1" max="240"></label>
     </div>
+    <label class="inline"><input type="checkbox" id="teamAllow"> allow all: ไม่ถามสิทธิ์ บล็อกเฉพาะที่กู้ไม่ได้</label>
+    <label class="inline"><input type="checkbox" id="teamVerify"> ตรวจจนผ่านก่อนจบ</label>
     <div id="teamMembers"></div>
-    <button type="button" id="addMember">+ สมาชิก</button>
+    <div class="row">
+      <button type="button" id="addMember">+ สมาชิก</button>
+      <select id="addRole" aria-label="สมาชิกจากบทบาท"></select>
+    </div>
     <p id="teamError" class="bad" role="alert"></p>
     <menu>
       <button type="button" id="teamDelete">ลบทีม</button>

@@ -56,3 +56,4 @@ legend{padding:0 4px;font-size:12px;color:var(--mute)}
 dialog label.inline{display:inline-flex;gap:6px;align-items:center;margin:0 14px 0 0}
 dialog label.inline>*{display:inline;width:auto}
 dialog menu{margin-top:10px}
+ol{padding-left:20px;margin:6px 0}

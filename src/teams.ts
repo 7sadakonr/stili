@@ -1,32 +1,47 @@
 import { join } from "node:path";
 import { home, newId, readJson, writeJson } from "./store";
 
-export interface Member { id: string; name: string; prompt: string; model: string; canEdit: boolean; lead: boolean }
+export interface Member { id: string; name: string; prompt: string; model: string; canEdit: boolean; lead: boolean; reviewer?: boolean }
 export interface Team {
   id: string; name: string; members: Member[];
   /** เมื่อจบ: เก็บ commit ไว้ใน branch หรือเปิด PR */
   finish: "branch" | "pr";
   maxRounds: number; maxMinutes: number;
+  /** ไม่ถามสิทธิ์ ปฏิเสธเองเฉพาะสิ่งที่กู้ไม่ได้ (ไม่ระบุ = เปิด) */
+  allowAll?: boolean;
+  /** รันคำสั่งตรวจและให้ผู้ตรวจยืนยันก่อนจบ */
+  verify?: boolean;
 }
 
 const m = (id: string, name: string, model: string, canEdit: boolean, prompt: string, lead = false): Member =>
   ({ id, name, model, canEdit, prompt, lead });
 
+/** บทบาทสำเร็จรูปให้เลือกใส่ทีม */
+export const ROLES: Omit<Member, "id" | "lead">[] = [
+  { name: "planner", model: "opus", canEdit: false, prompt: "คุณวางแผน: อ่านโค้ดแล้วแตกงานเป็นขั้นที่ตรวจได้ บอกไฟล์ที่ต้องแตะ ความเสี่ยง และวิธีตรวจแต่ละขั้น" },
+  { name: "critic", model: "opus", canEdit: false, prompt: "คุณจับผิดแผนและงาน: หาช่องโหว่ กรณีที่ตกหล่น และทางที่ง่ายกว่า บอกเฉพาะเรื่องที่มีหลักฐานจากโค้ด" },
+  { name: "verifier", model: "sonnet", canEdit: false, reviewer: true, prompt: "คุณตรวจรับงาน: รันและอ่านผลจริงก่อนตัดสิน เกณฑ์ข้อไหนไม่มีหลักฐานถือว่าไม่ผ่าน" },
+  { name: "debugger", model: "sonnet", canEdit: true, prompt: "คุณหาต้นตอบั๊ก: ทำซ้ำก่อน ตั้งสมมติฐานแล้วพิสูจน์ทีละข้อ แก้ที่ต้นตอและรันเทสต์" },
+  { name: "designer", model: "sonnet", canEdit: true, prompt: "คุณทำหน้าจอ: ใช้แบบและตัวแปรสีเดิมของโปรเจกต์ ตรวจทั้ง light, dark และจอแคบ" },
+  { name: "explorer", model: "haiku", canEdit: false, prompt: "คุณสำรวจโค้ด: หาไฟล์และจุดที่เกี่ยวข้อง ตอบสั้นพร้อม path และบรรทัด" },
+];
+
 export const PRESETS: Team[] = [
   {
-    id: "solo", name: "agent เดี่ยว", finish: "branch", maxRounds: 3, maxMinutes: 60,
+    id: "solo", name: "agent เดี่ยว", finish: "branch", maxRounds: 3, maxMinutes: 60, allowAll: true, verify: false,
     members: [m("agent", "Agent", "sonnet", true, "คุณคือผู้ช่วยเขียนโค้ดที่ทำงานตามคำสั่งของผู้ใช้ เสร็จแล้วรายงานสั้น ๆ ว่าทำอะไรไป", true)],
   },
   {
-    id: "dev", name: "ทีมพัฒนา", finish: "branch", maxRounds: 4, maxMinutes: 60,
+    id: "dev", name: "ทีมพัฒนา", finish: "branch", maxRounds: 6, maxMinutes: 90, allowAll: true, verify: true,
     members: [
       m("lead", "หัวหน้า", "opus", false, "คุณคือหัวหน้าทีมพัฒนา อ่านโค้ด แตกงานเป็นชิ้นที่ทำพร้อมกันได้ แล้วตรวจผลด้วยตัวเองก่อนปิดงาน", true),
       m("writer", "คนเขียน", "sonnet", true, "คุณเขียนโค้ดตามที่หัวหน้าสั่ง ตามแบบของโค้ดเดิม แล้วรายงานว่าแก้ไฟล์ไหนอย่างไร"),
       m("tester", "คนเทสต์", "sonnet", true, "คุณเขียนและรันเทสต์ของงานนี้ แก้เฉพาะไฟล์เทสต์ แล้วรายงานผลเทสต์ตามจริง"),
+      { ...ROLES.find((r) => r.name === "verifier")!, id: "verifier", name: "ผู้ตรวจ", lead: false },
     ],
   },
   {
-    id: "bugfix", name: "ทีมแก้บั๊ก", finish: "pr", maxRounds: 3, maxMinutes: 30,
+    id: "bugfix", name: "ทีมแก้บั๊ก", finish: "pr", maxRounds: 3, maxMinutes: 30, allowAll: true, verify: true,
     members: [
       m("orchestrator", "Orchestrator", "opus", false,
         "คุณคือ Orchestrator: อ่าน bug report ทำซ้ำปัญหา หา root cause จ่ายงานให้ Worker พร้อมวิธีตรวจ แล้วตรวจผลเอง ปิดงานได้ต่อเมื่อคุณตรวจเองแล้วว่าปัญหาหายจริง ถ้าทำซ้ำไม่ได้ให้ escalate พร้อมบอกว่าลองอะไรไปแล้ว", true),
@@ -55,7 +70,7 @@ export function clean(input: any): Team {
     const model = text(x.model, "model", 60);
     if (!/^[A-Za-z0-9][\w.\[\]-]*$/.test(model)) throw new Error(`ชื่อ model ไม่ถูกต้อง: ${model}`);
     const id = /^[a-z0-9-]{1,30}$/.test(x.id ?? "") ? x.id : newId();
-    return m(id, text(x.name, "ชื่อสมาชิก", 40), model, !!x.canEdit, String(x.prompt ?? "").slice(0, 4000), !!x.lead);
+    return { ...m(id, text(x.name, "ชื่อสมาชิก", 40), model, !!x.canEdit, String(x.prompt ?? "").slice(0, 4000), !!x.lead), reviewer: !x.lead && !!x.reviewer };
   });
   if (members.filter((x) => x.lead).length !== 1) throw new Error("ต้องมีหัวหน้าหนึ่งคน");
   if (new Set(members.map((x) => x.name)).size !== members.length || new Set(members.map((x) => x.id)).size !== members.length)
@@ -67,6 +82,8 @@ export function clean(input: any): Team {
     finish: input.finish === "pr" ? "pr" : "branch",
     maxRounds: count(input.maxRounds, 3, 10),
     maxMinutes: count(input.maxMinutes, 30, 240),
+    allowAll: input.allowAll !== false,
+    verify: !!input.verify,
   };
 }
 
