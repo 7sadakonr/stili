@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>stili mockup</title>
+<style>
+:root{--bg:#f5f4f1;--panel:#fff;--line:#dedbd4;--ink:#1f1e1b;--mute:#6f6b63;--acc:#1f5f8b;--ok:#2d6a43;--warn:#8a5a00;--bad:#9b2c2c}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--ink);font:14px/1.55 -apple-system,"Sukhumvit Set",sans-serif;height:100vh;display:flex;flex-direction:column}
+header{display:flex;gap:14px;align-items:center;padding:10px 16px;border-bottom:1px solid var(--line);background:var(--panel)}
+header b{font-size:16px}
+select,button,input{font:inherit;border:1px solid var(--line);background:var(--panel);color:var(--ink);border-radius:6px;padding:5px 11px}
+button{cursor:pointer}
+button.pri{background:var(--acc);border-color:var(--acc);color:#fff}
+.sp{flex:1}
+.view{flex:1;display:none;min-height:0}
+.view.on{display:grid;gap:12px;padding:12px}
+#a.on{grid-template-columns:250px 1fr 320px}
+#b.on{grid-template-columns:repeat(4,1fr) 390px}
+section{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;overflow:auto;min-height:0}
+h2{font-size:13px;margin-bottom:8px}
+.task{border:1px solid var(--line);border-radius:6px;padding:8px 10px;margin-bottom:8px}
+.task.sel{border-color:var(--acc);box-shadow:inset 3px 0 var(--acc)}
+.m{color:var(--mute);font-size:12px}
+.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}
+.agent{border:1px solid var(--line);border-radius:6px;margin-bottom:10px}
+.agent>div:first-child{display:flex;gap:8px;align-items:center;padding:7px 10px;border-bottom:1px solid var(--line)}
+pre{font:12px/1.6 ui-monospace,Menlo,monospace;white-space:pre-wrap;padding:8px 10px}
+.ask{border:2px solid var(--warn);border-radius:8px;padding:10px;margin-bottom:10px}
+.opt{display:block;width:100%;text-align:left;margin-top:6px}
+.say{display:flex;gap:8px}.say input{flex:1}
+dt{font-weight:600;margin-top:10px}
+</style>
+</head>
+<body>
+<header>
+  <b>stili</b>
+  <select aria-label="โปรเจกต์"><option>shop-api</option><option>web-front</option></select>
+  <span class="m">loop: กำลังรัน · ในคิว 2 งาน</span>
+  <span class="sp"></span>
+  <button data-v="a">แบบ A: ห้องควบคุม</button>
+  <button data-v="b">แบบ B: บอร์ดงาน</button>
+  <button>หยุด loop</button>
+  <button class="pri">+ แจ้ง bug</button>
+</header>
+
+<main class="view on" id="a">
+  <section>
+    <h2>คิวงาน</h2>
+    <div class="task sel">ตะกร้าคิดส่วนลดซ้ำ<div class="m">#42 GitHub · รอบ 2/3 · 11 นาที</div></div>
+    <div class="task">อัปโหลดรูปแล้วค้าง<div class="m">จากเว็บ · รอคิว</div></div>
+    <div class="task">export CSV ภาษาไทยเพี้ยน<div class="m">/stili:bug · รอคิว</div></div>
+    <h2 style="margin-top:16px">เสร็จแล้ว</h2>
+    <div class="task">login หมดอายุเร็ว<div class="m ok">draft PR #57</div></div>
+    <div class="task">อีเมลไม่ส่งบางครั้ง<div class="m bad">escalate: ทำซ้ำไม่ได้</div></div>
+  </section>
+  <section>
+    <h2>ทีม agent</h2>
+    <div class="agent"><div><b>Orchestrator</b><span class="m">opus · รอ Worker</span><span class="sp"></span><button>คุย</button><button>หยุด</button></div>
+<pre>ทำซ้ำได้แล้ว: ส่วนลดถูกใช้สองครั้งเมื่อกด refresh
+ส่งงานแก้ให้ Worker</pre></div>
+    <div class="agent"><div><b>Worker</b><span class="m ok">sonnet · กำลังรันเทสต์</span><span class="sp"></span><button>คุย</button><button>หยุด</button></div>
+<pre>Edit  src/cart/discount.ts
+Bash  bun test cart
+  11 pass, 1 fail
+แก้ edge case คูปองหมดอายุ</pre></div>
+    <div class="agent"><div><b>Advisor</b><span class="m">opus · ว่าง</span><span class="sp"></span><button>คุย</button><button>หยุด</button></div>
+<pre>ไม่ควรเช็กซ้ำที่ frontend ให้ทำ applyDiscount เป็น idempotent</pre></div>
+    <div class="say"><input placeholder="ส่งข้อความถึง Orchestrator"><button class="pri">ส่ง</button></div>
+  </section>
+  <section>
+    <div class="ask">
+      <b class="warn">Worker ถามคุณ</b>
+      <div>คูปองหมดอายุระหว่างจ่ายเงิน ควรทำอย่างไร</div>
+      <button class="opt">แจ้งเตือนแล้วคิดราคาใหม่ (แนะนำ)</button>
+      <button class="opt">ยอมให้ใช้ราคาเดิม</button>
+      <button class="opt">ตอบเอง…</button>
+    </div>
+    <h2>สรุปโดย Summarizer</h2>
+    <dl>
+      <dt>ตอนนี้ทำอะไร</dt><dd>แก้การคิดส่วนลดและรันเทสต์ตะกร้า</dd>
+      <dt>ผลลัพธ์</dt><dd>ผ่าน 11 จาก 12 เทสต์</dd>
+      <dt>ลองแล้วไม่เวิร์ค</dt><dd>ปิดปุ่มกดซ้ำที่ frontend ยัง refresh แล้วเกิดซ้ำได้</dd>
+    </dl>
+  </section>
+</main>
+
+<main class="view" id="b">
+  <section><h2>รอคิว (2)</h2>
+    <div class="task">อัปโหลดรูปแล้วค้าง<div class="m">จากเว็บ</div></div>
+    <div class="task">export CSV ภาษาไทยเพี้ยน<div class="m">/stili:bug</div></div></section>
+  <section><h2>กำลังทำ (1)</h2>
+    <div class="task sel">ตะกร้าคิดส่วนลดซ้ำ<div class="m">Worker กำลังรันเทสต์ · รอบ 2/3</div><div class="m warn">รอคุณตอบ 1 ข้อ</div></div></section>
+  <section><h2>draft PR รอรีวิว (1)</h2>
+    <div class="task">login หมดอายุเร็ว<div class="m ok">PR #57</div></div></section>
+  <section><h2>ต้องให้คนดู (1)</h2>
+    <div class="task">อีเมลไม่ส่งบางครั้ง<div class="m bad">ทำซ้ำไม่ได้</div></div></section>
+  <section>
+    <h2>ตะกร้าคิดส่วนลดซ้ำ</h2>
+    <div class="ask"><b class="warn">Worker ถามคุณ</b><div>คูปองหมดอายุระหว่างจ่ายเงิน ควรทำอย่างไร</div>
+      <button class="opt">แจ้งเตือนแล้วคิดราคาใหม่ (แนะนำ)</button><button class="opt">ยอมให้ใช้ราคาเดิม</button></div>
+    <dl><dt>ตอนนี้ทำอะไร</dt><dd>แก้การคิดส่วนลดและรันเทสต์</dd><dt>ผลลัพธ์</dt><dd>ผ่าน 11 จาก 12</dd><dt>ลองแล้วไม่เวิร์ค</dt><dd>ปิดปุ่มกดซ้ำที่ frontend</dd></dl>
+    <dt>Agent</dt>
+    <div class="task">Orchestrator <span class="m">รอ Worker</span></div>
+    <div class="task">Worker <span class="m ok">กำลังทำ</span></div>
+    <div class="task">Advisor <span class="m">ว่าง</span></div>
+    <div class="say"><input placeholder="ส่งข้อความ"><button class="pri">ส่ง</button></div>
+  </section>
+</main>
+
+<script>
+const show=v=>document.querySelectorAll('.view').forEach(e=>e.classList.toggle('on',e.id===v));
+document.querySelectorAll('[data-v]').forEach(b=>b.onclick=()=>show(b.dataset.v));
+if(location.hash==='#b')show('b');
+</script>
+</body>
+</html>
