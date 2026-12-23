@@ -1,0 +1,26 @@
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+export const sh = (cwd: string, ...cmd: string[]) => {
+  const r = Bun.spawnSync(cmd, { cwd });
+  if (!r.success) throw new Error(r.stderr.toString());
+  return r.stdout.toString().trim();
+};
+
+/** repo ชั่วคราวพร้อม bare remote และ STILI_HOME แยก */
+export function sandbox() {
+  const root = mkdtempSync(join(tmpdir(), "stili-"));
+  process.env.STILI_HOME = join(root, "home");
+  const repo = join(root, "repo"), remote = join(root, "remote.git");
+  sh(root, "git", "init", "-q", "--bare", remote);
+  sh(root, "git", "init", "-q", "-b", "main", repo);
+  for (const [k, v] of [["user.email", "t@example.com"], ["user.name", "t"], ["commit.gpgsign", "false"]]) sh(repo, "git", "config", k!, v!);
+  writeFileSync(join(repo, "sum.js"), "export const sum = (a, b) => a - b;\n");
+  writeFileSync(join(repo, "sum.test.js"), 'import { expect, test } from "bun:test";\nimport { sum } from "./sum.js";\ntest("sum", () => expect(sum(2, 3)).toBe(5));\n');
+  sh(repo, "git", "add", "-A");
+  sh(repo, "git", "commit", "-qm", "init");
+  sh(repo, "git", "remote", "add", "origin", remote);
+  sh(repo, "git", "push", "-q", "origin", "main");
+  return { root, repo, remote };
+}

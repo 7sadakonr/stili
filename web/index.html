@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>stili</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <button id="back" class="link" hidden>← บอร์ด</button>
+  <b>stili</b>
+  <select id="project" aria-label="โปรเจกต์"></select>
+  <span id="status" class="m" role="status"></span>
+  <span class="sp"></span>
+  <button id="addProject">+ โปรเจกต์</button>
+  <button id="loop"></button>
+  <button id="addBug" class="pri">+ แจ้ง bug</button>
+</header>
+<div id="error" role="alert" hidden></div>
+
+<main id="board"></main>
+
+<main id="room" hidden>
+  <section><h2>คิวงาน</h2><div id="queue"></div></section>
+  <section>
+    <div id="head"></div>
+    <div id="agents"></div>
+    <form id="say">
+      <select id="to" aria-label="ส่งถึง"><option value="orchestrator">Orchestrator</option><option value="worker">Worker</option><option value="advisor">Advisor</option></select>
+      <input id="msg" placeholder="ส่งข้อความแทรก" aria-label="ข้อความ" required>
+      <button class="pri">ส่ง</button>
+    </form>
+  </section>
+  <section><div id="questions"></div><h2>สรุปโดย Summarizer</h2><div id="summary"></div></section>
+</main>
+
+<dialog id="bugDialog">
+  <form method="dialog">
+    <h2>แจ้ง bug</h2>
+    <label>โปรเจกต์<select id="bugProject" required></select></label>
+    <label>หัวข้อ<input id="bugTitle" required></label>
+    <label>รายละเอียด / วิธีทำซ้ำ<textarea id="bugBody" rows="7"></textarea></label>
+    <menu><button value="cancel" formnovalidate>ยกเลิก</button><button value="ok" class="pri">เข้าคิว</button></menu>
+  </form>
+</dialog>
+<dialog id="projectDialog">
+  <form method="dialog">
+    <h2>เพิ่มโปรเจกต์</h2>
+    <label>path ของ git repo ในเครื่องนี้<input id="path" required placeholder="/Users/you/code/app"></label>
+    <menu><button value="cancel" formnovalidate>ยกเลิก</button><button value="ok" class="pri">เพิ่ม</button></menu>
+  </form>
+</dialog>
+<script src="/app.js"></script>
+</body>
+</html>

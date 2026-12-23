@@ -1,0 +1,5 @@
+{
+  "name": "stili",
+  "version": "0.1.0",
+  "description": "ทีม agent แก้ bug อัตโนมัติถึง draft PR พร้อม web dashboard บน localhost"
+}
