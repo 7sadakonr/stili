@@ -1,5 +1,5 @@
 {
   "name": "stili",
   "owner": { "name": "7sadakonr" },
-  "plugins": [{ "name": "stili", "source": "./", "description": "ทีม agent แก้ bug อัตโนมัติถึง draft PR พร้อม web dashboard" }]
+  "plugins": [{ "name": "stili", "source": "./", "description": "ศูนย์ควบคุม agent และ agent team ผ่านเว็บ" }]
 }

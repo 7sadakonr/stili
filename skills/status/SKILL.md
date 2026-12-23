@@ -1,6 +1,6 @@
 ---
 name: status
-description: Show the stili queue, running work, draft PRs and escalations. Use when the user says /stili:status or asks how stili is doing.
+description: Show stili teams, tasks, running work, pull requests and escalations. Use when the user says /stili:status or asks how stili is doing.
 allowed-tools: Bash(bun:*)
 ---
 
