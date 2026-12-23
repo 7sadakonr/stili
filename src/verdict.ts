@@ -1,11 +1,38 @@
 export interface Plan { stories: { title: string; accept: string }[]; checks: string[] }
+export const WORKER_ROLES = ["coder", "tester", "debugger", "designer"] as const;
+export const MODELS = ["haiku", "sonnet", "opus"] as const;
+export const MAX_STEPS_PER_ASSIGN = 8;
+export interface Assigned { id: string; title: string; accept: string; instructions: string; role: string; model: string; after: string[] }
 export type Verdict =
+  | { action: "assign"; setup: string; checks: string[]; tasks: Assigned[] }
+  | { action: "needs_info"; questions: string[] }
   | ({ action: "plan" } & Plan)
   | { action: "dispatch"; tasks: { to: string; instructions: string }[] }
-  | { action: "done"; title: string; summary: string }
+  | { action: "done"; title: string; summary: string; risk?: string }
   | { action: "escalate"; reason: string };
 
 const filled = (v: unknown) => typeof v === "string" && !!v.trim();
+const commands = (v: unknown): string[] => (Array.isArray(v) ? v : []).filter(filled).slice(0, 5);
+
+function assigned(list: any): Assigned[] | null {
+  if (!Array.isArray(list) || !list.length || list.length > MAX_STEPS_PER_ASSIGN) return null;
+  if (!list.every((t) => filled(t?.title) && filled(t?.accept) && filled(t?.instructions))) return null;
+  const out: Assigned[] = list.map((t, i) => ({
+    id: String(t.id ?? i + 1), title: t.title.trim().slice(0, 120), accept: t.accept, instructions: t.instructions,
+    role: WORKER_ROLES.includes(t.role) ? t.role : "coder", model: MODELS.includes(t.model) ? t.model : "sonnet",
+    after: (Array.isArray(t.after) ? t.after : []).map(String),
+  }));
+  const ids = new Set(out.map((t) => t.id));
+  if (ids.size !== out.length || out.some((t) => t.after.some((a) => !ids.has(a)))) return null;
+  // ห้ามรอกันเป็นวง
+  const done = new Set<string>();
+  while (done.size < out.length) {
+    const ready = out.filter((t) => !done.has(t.id) && t.after.every((a) => done.has(a)));
+    if (!ready.length) return null;
+    ready.forEach((t) => done.add(t.id));
+  }
+  return out;
+}
 
 function lastJson(text: string): any {
   const blocks = [...text.matchAll(/```json\s*\n([\s\S]*?)\n\s*```/g)].map((m) => m[1]!);
@@ -27,7 +54,15 @@ export function parseVerdict(text: string): Verdict | null {
     const v = lastJson(text);
     if (v.action === "plan") {
       if (!Array.isArray(v.stories) || !v.stories.length || !v.stories.every((s: any) => filled(s?.title) && filled(s?.accept))) return null;
-      return { action: "plan", stories: v.stories.slice(0, 20), checks: (Array.isArray(v.checks) ? v.checks : []).filter(filled).slice(0, 5) };
+      return { action: "plan", stories: v.stories.slice(0, 20), checks: commands(v.checks) };
+    }
+    if (v.action === "assign") {
+      const tasks = assigned(v.tasks);
+      return tasks ? { action: "assign", setup: filled(v.setup) ? v.setup.trim() : "", checks: commands(v.checks), tasks } : null;
+    }
+    if (v.action === "needs_info") {
+      const questions = commands(v.questions);
+      return questions.length ? { action: "needs_info", questions } : null;
     }
     if (v.action === "dispatch")
       return Array.isArray(v.tasks) && v.tasks.length && v.tasks.every((t: any) => filled(t?.to) && filled(t?.instructions)) ? v : null;

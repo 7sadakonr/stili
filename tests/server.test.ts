@@ -131,3 +131,67 @@ test("opening claude in a repo starts the server, adds the project and shows the
     if (info) process.kill(info.pid, "SIGTERM");
   }
 });
+
+test("the queue follows priority and blockers, and merged work unblocks the next task", async () => {
+  const { repo } = sandbox();
+  store.saveConfig({ maxTasks: 1 });
+  const p = store.addProject(repo);
+  const started: string[] = [];
+  const state: { merged: "open" | "merged" } = { merged: "open" };
+  const server = createServer({
+    port: 0, token: "t", list: async () => [],
+    deps: {
+      agent: () => {
+        let die = () => {};
+        return { busy: false, ask: () => new Promise<string>((_, reject) => (die = () => reject(new Error("ปิด")))), say() {}, interrupt() {}, kill: () => die() };
+      },
+      prepare: async (_p, t) => { started.push(t.title); return { dir: repo }; },
+      merged: async () => state.merged,
+    },
+  });
+  const api = async (path: string, body?: object) => {
+    const r = await fetch(`http://127.0.0.1:${server.port}${path}`, {
+      method: body ? "POST" : "GET", body: body && JSON.stringify(body),
+      headers: { authorization: "Bearer t", "content-type": "application/json" },
+    });
+    return { status: r.status, data: (await r.json()) as any };
+  };
+  const add = async (title: string, extra: object = {}) => (await api("/api/tasks", { projectId: p.id, title, backlog: true, ...extra })).data;
+  try {
+    const low = await add("ต่ำ", { priority: 4 });
+    const urgent = await add("ด่วน", { priority: 1 });
+    const after = await add("รอด่วน", { priority: 1, blockedBy: [urgent.id] });
+    expect(low).toMatchObject({ auto: true, num: 1, status: "backlog" });
+    expect((await api("/api/tasks/update", { taskId: urgent.id, blockedBy: [after.id] })).status).toBe(400);
+    expect((await api("/api/tasks/move", { taskId: low.id, to: "closed" })).status).toBe(409);
+
+    store.updateTask(urgent.id, { status: "pr", prUrl: "https://example.com/1" });
+    for (const t of [low, after]) store.updateTask(t.id, { status: "queued" });
+    server.tick();
+    await Bun.sleep(20);
+    // งานที่รอยังเริ่มไม่ได้แม้สำคัญกว่า
+    expect(started).toEqual(["ต่ำ"]);
+    state.merged = "merged";
+    await server.sweep();
+    await api("/api/stop", { taskId: low.id });
+    await Bun.sleep(20);
+    server.tick();
+    await Bun.sleep(20);
+    expect(started).toEqual(["ต่ำ", "รอด่วน"]);
+    const s = (await api("/api/state")).data;
+    expect(s.tasks.find((t: any) => t.id === urgent.id)).toMatchObject({ status: "closed", key: "REP-2" });
+    expect(s.projects[0].open).toBe(false);
+  } finally {
+    server.stop();
+  }
+});
+
+test("tasks saved by the previous version still load with numbers", () => {
+  const { repo } = sandbox();
+  const p = store.addProject(repo);
+  store.writeJson(join(store.stiliDir(p), "tasks.json"), [
+    { id: "b", projectId: p.id, title: "สอง", team: { members: [] }, createdAt: 2, status: "done" },
+    { id: "a", projectId: p.id, title: "หนึ่ง", team: { members: [] }, createdAt: 1, status: "stopped" },
+  ]);
+  expect(store.tasks(p).map((t) => [t.id, t.num])).toEqual([["b", 2], ["a", 1]]);
+});

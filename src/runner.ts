@@ -15,36 +15,42 @@ export interface Deps {
   agent: (o: AgentOptions) => AgentLike;
   prepare: typeof git.prepare;
   openPr: typeof git.openPr;
+  merged: typeof git.merged;
   emit: (type: string, data: unknown) => void;
 }
-const defaults: Deps = { agent: (o) => new ClaudeAgent(o), prepare: git.prepare, openPr: git.openPr, emit: () => {} };
+const defaults: Deps = { agent: (o) => new ClaudeAgent(o), prepare: git.prepare, openPr: git.openPr, merged: git.merged, emit: () => {} };
 
 export type AgentState = "busy" | "idle" | "waiting" | "paused";
 const CHECK_TIMEOUT_MS = 10 * 60_000;
-const CONTINUE = "การใช้งานติด limit จึงพักไป ตอนนี้ใช้ได้แล้ว ทำงานต่อจากที่ค้างไว้";
+export const CONTINUE = "การใช้งานติด limit จึงพักไป ตอนนี้ใช้ได้แล้ว ทำงานต่อจากที่ค้างไว้";
+
+export interface Work { target: Member; first: string; said?: string; resumed: boolean; solo: boolean }
 
 /** รันงานหนึ่งงาน: หัวหน้าทีมตัดสิน server ส่งงานให้ลูกทีมพร้อมกัน จบตามที่ทีมตั้งไว้ */
 export class Run {
-  private agents = new Map<string, AgentLike>();
+  protected agents = new Map<string, AgentLike>();
   private pending = new Map<string, Pending & { resolve: (r: ToolReply) => void }>();
-  private stopped: string | null = null;
+  protected stopped: string | null = null;
   private activeMs = 0;
   private seq = 0;
-  private deps: Deps;
-  private ws: store.Workspace | null = null;
-  private canAsk = false;
+  protected deps: Deps;
+  protected ws: store.Workspace | null = null;
+  protected canAsk = false;
   private edited = false;
   private failures = 0;
   private lastFailure = "";
-  private checking: ReturnType<typeof Bun.spawn> | null = null;
+  private checking = new Set<ReturnType<typeof Bun.spawn>>();
 
   constructor(readonly task: store.Task, readonly project: store.Project, deps: Partial<Deps> = {}) {
     this.deps = { ...defaults, ...deps };
   }
 
-  private get members() { return this.task.team.members; }
-  private get lead() { return this.members.find((m) => m.lead)!; }
-  private member(key: string): Member | undefined { return this.members.find((m) => m.id === key || m.name === key); }
+  protected get members() { return this.task.team.members; }
+  protected get lead() { return this.members.find((m) => m.lead)!; }
+  /** โฟลเดอร์ที่สมาชิกคนนี้ทำงาน */
+  protected dirOf(_id: string): string { return this.ws!.dir; }
+  protected systemOf(m: Member): string { return system(m, this.task.team, this.task.place); }
+  protected member(key: string): Member | undefined { return this.members.find((m) => m.id === key || m.name === key); }
 
   get questions(): Pending[] {
     return [...this.pending.values()].map(({ resolve, ...p }) => p);
@@ -57,7 +63,7 @@ export class Run {
     }));
   }
 
-  private log(e: AgentEvent) {
+  protected log(e: AgentEvent) {
     const entry = { ...e, at: Date.now(), taskId: this.task.id };
     const logs = join(store.stiliDir(this.project), "logs");
     mkdirSync(logs, { recursive: true });
@@ -65,13 +71,13 @@ export class Run {
     this.deps.emit("event", entry);
   }
 
-  private agent(id: string): AgentLike {
+  protected agent(id: string): AgentLike {
     let a = this.agents.get(id);
     if (!a) {
       const m = this.member(id)!;
       a = this.deps.agent({
-        role: id, cwd: this.ws!.dir, model: m.model, compact: store.config().compact,
-        system: system(m, this.task.team, this.task.place), resume: this.task.sessions[id],
+        role: id, cwd: this.dirOf(id), model: m.model, compact: store.config().compact,
+        system: this.systemOf(m), resume: this.task.sessions[id],
         onSession: (sid) => this.update({ sessions: { ...this.task.sessions, [id]: sid } }),
         onEvent: (e) => this.log(e),
         onTool: (r) => this.tool(m, r),
@@ -83,7 +89,7 @@ export class Run {
 
   private tool(m: Member, { tool, input }: ToolRequest): Promise<ToolReply> {
     const allowAll = this.task.team.allowAll !== false;
-    const ctx = { root: this.ws!.dir, canEdit: m.canEdit, place: this.task.place, allowAll };
+    const ctx = { root: this.dirOf(m.id), canEdit: m.canEdit, place: this.task.place, allowAll };
     const d = decide(tool, input, ctx);
     if (d === "allow") return Promise.resolve({ behavior: "allow", updatedInput: input });
     if (d === "deny") {
@@ -126,26 +132,26 @@ export class Run {
   }
   stop(reason = "ผู้ใช้สั่งหยุด") {
     this.stopped ??= reason;
-    this.checking?.kill();
+    for (const p of this.checking) p.kill();
     for (const p of this.questions) this.answer(p.id, { allow: false, message: reason });
     for (const a of this.agents.values()) a.kill();
   }
 
-  private async turn(id: string, text: string): Promise<string> {
+  protected async turn(id: string, text: string): Promise<string> {
     if (this.stopped) throw new Error(this.stopped);
     return this.agent(id).ask(text);
   }
 
-  private update(patch: Partial<store.Task>) {
+  protected update(patch: Partial<store.Task>) {
     Object.assign(this.task, store.updateTask(this.task.id, patch));
     this.deps.emit("state", {});
   }
 
-  private note(text: string) {
+  protected note(text: string) {
     this.log({ role: this.lead.id, kind: "text", text });
   }
 
-  private finish(status: store.Status, patch: Partial<store.Task> = {}) {
+  protected finish(status: store.Status, patch: Partial<store.Task> = {}) {
     this.update({ status, ...patch });
     const what = status === "pr" ? `push และเปิด PR แล้ว ${this.task.prUrl}`
       : status === "done" ? (this.task.ws?.branch ? `เสร็จ งานอยู่ใน branch ${this.task.ws.branch}` : "เสร็จ")
@@ -159,22 +165,23 @@ export class Run {
     );
   }
 
-  private async idle() {
+  protected async idle() {
     // ข้อความที่ผู้ใช้สั่งลูกทีมตรง ๆ อาจยังทำอยู่
     while (!this.stopped && [...this.agents.values()].some((a) => a.busy)) await Bun.sleep(100);
     if (this.stopped) throw new Error(this.stopped);
   }
 
   /** รันคำสั่งตรวจเอง ไม่เชื่อรายงานของ agent */
-  private async runCheck(command: string): Promise<{ ok: boolean; output: string }> {
-    const file = join(tmpdir(), `stili-check-${this.task.id}.log`);
+  protected async runCheck(command: string, dir = this.ws!.dir): Promise<{ ok: boolean; output: string }> {
+    const file = join(tmpdir(), `stili-check-${this.task.id}-${++this.seq}.log`);
     const out = Bun.file(file);
     await Bun.write(out, "");
-    const p = (this.checking = Bun.spawn(["sh", "-c", `{ ${command}\n} 2>&1`], {
-      cwd: this.ws!.dir, env: childEnv(), stdin: "ignore", stdout: out, stderr: "ignore", timeout: CHECK_TIMEOUT_MS,
-    }));
+    const p = Bun.spawn(["sh", "-c", `{ ${command}\n} 2>&1`], {
+      cwd: dir, env: childEnv(), stdin: "ignore", stdout: out, stderr: "ignore", timeout: CHECK_TIMEOUT_MS,
+    });
+    this.checking.add(p);
     const code = await p.exited;
-    this.checking = null;
+    this.checking.delete(p);
     const output = readFileSync(file, "utf8").slice(-2000);
     rmSync(file, { force: true });
     if (this.stopped) throw new Error(this.stopped);
@@ -286,6 +293,13 @@ export class Run {
     this.finish("escalated", { reason: `เกิน ${maxSteps} ขั้นโดยยังไม่จบ` });
   }
 
+  protected async work({ target, first, solo }: Work): Promise<void> {
+    if (solo || !target.lead) {
+      const reply = await this.turn(target.id, first);
+      await this.deliver(this.task.title, reply.slice(0, 2000), target.lead);
+    } else await this.teamLoop(first);
+  }
+
   async start(tickMs = 1000): Promise<void> {
     const { maxMinutes } = this.task.team;
     // เวลาที่รอคนตอบหรือรอคำสั่งต่อไม่นับรวมเพดาน
@@ -315,10 +329,7 @@ export class Run {
       this.edited = resumed || target.canEdit;
       if (!resumed && !said) this.update({ plan: undefined });
 
-      if (solo || !target.lead) {
-        const reply = await this.turn(target.id, first);
-        await this.deliver(this.task.title, reply.slice(0, 2000), target.lead);
-      } else await this.teamLoop(first);
+      await this.work({ target, first, said, resumed, solo });
     } catch (e) {
       if (e instanceof RateLimited && e.until && !this.stopped) {
         const until = e.until + 60_000;

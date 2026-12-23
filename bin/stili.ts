@@ -88,10 +88,11 @@ async function main([cmd, ...args]: string[]) {
   } else if (cmd === "run") {
     // stdin: บรรทัดแรกชื่อทีม บรรทัดสองหัวข้อ ที่เหลือรายละเอียด
     const [name = "", title = "", ...rest] = (await Bun.stdin.text()).trim().split("\n");
-    const { team, teams } = await import("../src/teams");
-    const picked = team(name.trim());
-    if (!picked) throw new Error(`ไม่พบทีม "${name.trim()}" ทีมที่มี: ${teams().map((t) => t.name).join(", ")}`);
-    const t = store.addTask(store.addProject(process.cwd()), { title, body: rest.join("\n").trim(), source: "cli", team: picked });
+    const { autoTeam, team, teams } = await import("../src/teams");
+    const auto = name.trim() === "auto";
+    const picked = auto ? autoTeam() : team(name.trim());
+    if (!picked) throw new Error(`ไม่พบทีม "${name.trim()}" ใช้ auto หรือ: ${teams().map((t) => t.name).join(", ")}`);
+    const t = store.addTask(store.addProject(process.cwd()), { title, body: rest.join("\n").trim(), source: "cli", team: picked, auto });
     console.log(`เข้าคิวแล้ว ${t.id}: ${t.title} (${picked.name}, ${t.place === "folder" ? "โฟลเดอร์จริง" : "worktree แยก"})`);
     if (!(await alive())) console.log("server ยังไม่เปิด ใช้ /stili:web เพื่อให้เริ่มทำงาน");
   } else if (cmd === "status") {

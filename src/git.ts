@@ -1,5 +1,5 @@
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { copyFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { childEnv } from "./agent";
 import { stiliDir, type Project, type Task, type Workspace } from "./store";
 
@@ -30,6 +30,7 @@ export async function prepare(p: Project, t: Task): Promise<Workspace> {
   if (!existsSync(dir)) {
     const exists = await run(p.path, ["git", "rev-parse", "--verify", branch]).then(() => true, () => false);
     await run(p.path, ["git", "worktree", "add", dir, ...(exists ? [branch] : ["-b", branch, from])]);
+    await copyEnv(p.path, dir);
   }
   return { dir, branch, base, from };
 }
@@ -51,4 +52,62 @@ export async function openPr(ws: Workspace, t: Task, title: string, body: string
   await run(ws.dir, ["git", "push", "-u", "origin", ws.branch!]);
   if (t.prUrl) return t.prUrl; // มี PR แล้ว push ก็อัปเดตให้
   return run(ws.dir, ["gh", "pr", "create", "--base", ws.base!, "--head", ws.branch!, "--title", title, "--body", body || title]);
+}
+
+/** คัดลอกไฟล์ .env ที่ gitignore อยู่เข้า worktree ใหม่ คัดลอกไม่ใช่ link เพื่อไม่ให้ agent แก้ของจริง */
+export async function copyEnv(from: string, to: string) {
+  const list = await run(from, ["git", "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", ":(glob)**/.env*"]).catch(() => "");
+  for (const file of list.split("\0")) {
+    if (!basename(file).startsWith(".env") || /(^|\/)(node_modules|\.stili)\//.test(file) || existsSync(join(to, file))) continue;
+    mkdirSync(dirname(join(to, file)), { recursive: true });
+    copyFileSync(join(from, file), join(to, file));
+    // ถ้า worktree ไม่ได้ ignore ไฟล์นี้ มันจะติดเข้า commit
+    if (!(await run(to, ["git", "check-ignore", "-q", file]).then(() => true, () => false))) rmSync(join(to, file));
+  }
+}
+
+/** worktree ของงานย่อย แตกจาก branch ของงาน ณ ตอนนี้ */
+export async function prepareStep(p: Project, t: Task, ws: Workspace, stepId: string): Promise<Workspace> {
+  const branch = `${ws.branch}-${stepId}`;
+  const dir = join(stiliDir(p), "worktrees", `${t.id}-${stepId}`);
+  if (existsSync(dir)) await run(p.path, ["git", "worktree", "remove", "--force", dir]);
+  const from = await run(ws.dir, ["git", "rev-parse", "HEAD"]);
+  await run(p.path, ["git", "worktree", "add", "-B", branch, dir, from]);
+  await copyEnv(ws.dir, dir);
+  return { dir, branch, base: ws.branch, from };
+}
+
+/** รวมงานย่อยเข้า branch ของงาน ถ้าชนคืนรายชื่อไฟล์ และปล่อย conflict ไว้ใน worktree ของงานย่อยให้แก้ */
+export async function mergeStep(ws: Workspace, step: Workspace): Promise<string | null> {
+  try {
+    await run(ws.dir, ["git", "merge", "--no-ff", "--no-edit", step.branch!]);
+    return null;
+  } catch (e) {
+    await run(ws.dir, ["git", "merge", "--abort"]).catch(() => {});
+    await run(step.dir, ["git", "merge", "--no-edit", ws.branch!]).catch(() => {});
+    return (await run(step.dir, ["git", "diff", "--name-only", "--diff-filter=U"])) || (e as Error).message;
+  }
+}
+
+export async function removeStep(p: Project, step: Workspace) {
+  if (!step.branch?.startsWith("stili/")) throw new Error("ลบได้เฉพาะ worktree ของงานย่อย");
+  await run(p.path, ["git", "worktree", "remove", "--force", step.dir]);
+  await run(p.path, ["git", "branch", "-D", step.branch]);
+}
+
+export const hasRemote = (dir: string) => run(dir, ["git", "remote", "get-url", "origin"]).then(() => true, () => false);
+
+/** งานที่รอรีวิวถูก merge หรือยัง */
+export async function merged(p: Project, t: Task): Promise<"merged" | "closed" | "open"> {
+  if (t.prUrl) {
+    if (!t.prUrl.startsWith("https://")) return "open";
+    const state = await run(p.path, ["gh", "pr", "view", t.prUrl, "--json", "state", "-q", ".state"]);
+    return state === "MERGED" ? "merged" : state === "CLOSED" ? "closed" : "open";
+  }
+  const { branch, base, from } = t.ws ?? {};
+  if (!branch || !base || !from) return "open";
+  if ((await run(p.path, ["git", "rev-list", "--count", `${from}..${branch}`])) === "0") return "open";
+  for (const target of [base, `origin/${base}`])
+    if (await run(p.path, ["git", "merge-base", "--is-ancestor", branch, target]).then(() => true, () => false)) return "merged";
+  return "open";
 }

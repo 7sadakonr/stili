@@ -4,11 +4,19 @@ import { basename, join, resolve } from "node:path";
 import type { Team } from "./teams";
 import type { Plan } from "./verdict";
 
-export type Status = "queued" | "running" | "done" | "pr" | "escalated" | "stopped";
+/** done/pr = รอคน merge, closed = เสร็จจริง */
+export type Status = "backlog" | "queued" | "running" | "done" | "pr" | "escalated" | "stopped" | "closed";
 export type Source = "web" | "cli";
 export type Place = "worktree" | "folder";
 export interface Summary { doing: string; result: string; failed: string }
 export interface Workspace { dir: string; branch?: string; base?: string; from?: string }
+/** งานย่อยที่ Advisor แตกให้ worker หนึ่งตัว (id ตรงกับ id สมาชิกในทีม) */
+export interface Step {
+  id: string; title: string; accept: string; instructions: string; after: string[];
+  status: "todo" | "doing" | "done" | "failed"; attempts: number;
+  /** ทำใน worktree ของตัวเองแล้ว merge กลับ */
+  isolated: boolean; ws?: Workspace; report?: string;
+}
 export interface Task {
   id: string; projectId: string; title: string; body: string; source: Source;
   /** สำเนาทีมตอนสั่งงาน แก้ทีมทีหลังไม่กระทบงานที่สั่งไปแล้ว */
@@ -23,11 +31,27 @@ export interface Task {
   plan?: Plan;
   /** ติด limit รอถึงเวลานี้ (ms) */
   waitUntil?: number;
+  /** AI จัดทีมเอง */
+  auto?: boolean;
+  num?: number;
+  /** 1 ด่วน, 2 สูง, 3 ปกติ, 4 ต่ำ */
+  priority?: number;
+  /** ลำดับในคอลัมน์ */
+  order?: number;
+  blockedBy?: string[];
+  steps?: Step[];
+  checks?: string[]; setup?: string;
+  /** คำสั่งตรวจที่ล้มอยู่แล้วก่อนเริ่ม ไม่ใช้ตัดสินงานย่อย */
+  baseline?: string[];
+  /** ผลตรวจที่ server รันเอง ใส่ในเนื้อ PR */
+  results?: string[];
 }
 export interface Project { id: string; name: string; path: string; git?: boolean }
 export interface Config {
   maxTasks: number; compact: number; summarizerModel: string;
   claudeConfigDir?: string;
+  advisorModel: string;
+  reviewerModel: string;
   /** เปิด claude ใน terminal แล้วเปิด server และเพิ่มโปรเจกต์ให้เอง */
   autoStart: boolean;
   /** config dir ของ claude ที่เคยใช้ ("" คือค่า default) ใช้หา session ใน terminal */
@@ -47,7 +71,7 @@ export function writeJson(file: string, value: unknown) {
   renameSync(tmp, file);
 }
 
-const DEFAULTS: Config = { maxTasks: 4, compact: 400_000, summarizerModel: "haiku", configDirs: [""], autoStart: true };
+const DEFAULTS: Config = { maxTasks: 4, compact: 400_000, summarizerModel: "haiku", advisorModel: "opus", reviewerModel: "sonnet", configDirs: [""], autoStart: true };
 export function config(): Config {
   return { ...DEFAULTS, ...readJson<Partial<Config>>(join(home(), "config.json"), {}) };
 }
@@ -103,22 +127,38 @@ export function addProject(path: string, opts: { gitOnly?: boolean } = {}): Proj
 export const stiliDir = (p: Project) => join(p.path, ".stili");
 const tasksFile = (p: Project) => join(stiliDir(p), "tasks.json");
 // งานจากรุ่นก่อนไม่มีทีม อ่านไม่ได้จึงข้าม
-export const tasks = (p: Project) => readJson<Task[]>(tasksFile(p), []).filter((t) => t.team);
+export function tasks(p: Project): Task[] {
+  const list = readJson<Task[]>(tasksFile(p), []).filter((t) => t.team);
+  // งานจากรุ่นก่อนยังไม่มีเลข
+  let last = Math.max(0, ...list.map((t) => t.num ?? 0));
+  for (const t of [...list].sort((a, b) => a.createdAt - b.createdAt)) t.num ??= ++last;
+  return list;
+}
+/** รหัสงานแบบ STI-7 */
+export const taskKey = (p: Project, t: Task) => `${p.name.replace(/[^A-Za-z0-9]/g, "").slice(0, 3).toUpperCase() || "T"}-${t.num}`;
 export const allTasks = () => projects().flatMap(tasks).sort((a, b) => a.createdAt - b.createdAt);
 export const findTask = (tid: string) => allTasks().find((t) => t.id === tid);
 
-export function addTask(p: Project, input: { title: string; body?: string; source: Source; team: Team; place?: Place; interview?: boolean }): Task {
+export interface NewTask {
+  title: string; body?: string; source: Source; team: Team; place?: Place; interview?: boolean;
+  auto?: boolean; priority?: number; blockedBy?: string[]; backlog?: boolean;
+}
+export function addTask(p: Project, input: NewTask): Task {
   const title = input.title?.trim();
   if (!title) throw new Error("ต้องมีหัวข้องาน");
   const place = input.place ?? (p.git === false ? "folder" : "worktree");
   if (place === "worktree" && p.git === false) throw new Error("โฟลเดอร์นี้ไม่ใช่ git repo เลือกทำในโฟลเดอร์จริง");
+  const list = tasks(p);
   const t: Task = {
     id: newId(), projectId: p.id, title, body: input.body ?? "", source: input.source, team: input.team, place,
-    status: "queued", round: 0, createdAt: Date.now(), sessions: {}, interview: !!input.interview,
+    status: input.backlog ? "backlog" : "queued", round: 0, createdAt: Date.now(), sessions: {}, interview: !!input.interview,
+    auto: !!input.auto, priority: priority(input.priority), order: Date.now(), blockedBy: input.blockedBy ?? [],
+    num: Math.max(0, ...list.map((x) => x.num!)) + 1,
   };
-  writeJson(tasksFile(p), [...tasks(p), t]);
+  writeJson(tasksFile(p), [...list, t]);
   return t;
 }
+export const priority = (v: unknown) => ([1, 2, 3, 4].includes(Number(v)) ? Number(v) : 3);
 export function updateTask(tid: string, patch: Partial<Task>): Task {
   for (const p of projects()) {
     const list = tasks(p);

@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { home, newId, readJson, writeJson } from "./store";
+import { config, home, newId, readJson, writeJson } from "./store";
 
 export interface Member { id: string; name: string; prompt: string; model: string; canEdit: boolean; lead: boolean; reviewer?: boolean }
 export interface Team {
@@ -25,6 +25,27 @@ export const ROLES: Omit<Member, "id" | "lead">[] = [
   { name: "designer", model: "sonnet", canEdit: true, prompt: "คุณทำหน้าจอ: ใช้แบบและตัวแปรสีเดิมของโปรเจกต์ ตรวจทั้ง light, dark และจอแคบ" },
   { name: "explorer", model: "haiku", canEdit: false, prompt: "คุณสำรวจโค้ด: หาไฟล์และจุดที่เกี่ยวข้อง ตอบสั้นพร้อม path และบรรทัด" },
 ];
+
+/** บทบาทของ worker ที่ Advisor เลือกได้ */
+export function worker(id: string, name: string, role: string, model: string): Member {
+  const prompt = ROLES.find((r) => r.name === role)?.prompt
+    ?? (role === "tester" ? "คุณเขียนและรันเทสต์ให้ครอบคลุมเกณฑ์ แล้วรายงานผลตามจริง" : "คุณเขียนโค้ดตามงานที่ได้รับ ตามแบบของโค้ดเดิม แล้วตรวจก่อนรายงาน");
+  return { id, name, model, prompt, canEdit: true, lead: false };
+}
+
+/** ทีมตั้งต้นของงานที่ AI จัดเอง worker ถูกเพิ่มเมื่อ Advisor แบ่งงาน */
+export function autoTeam(): Team {
+  const c = config();
+  return {
+    id: "auto", name: "AI จัดทีม", finish: "pr", maxRounds: 3, maxMinutes: 180, allowAll: true, verify: true,
+    members: [
+      { id: "advisor", name: "Advisor", model: c.advisorModel, canEdit: false, lead: true,
+        prompt: "คุณคือ Advisor หัวหน้าทีม: อ่านโค้ด แบ่งงาน เลือกคนทำ ให้คำแนะนำเมื่อลูกทีมติด และสรุปผล ห้ามแก้ไฟล์เอง" },
+      { id: "reviewer", name: "Reviewer", model: c.reviewerModel, canEdit: false, lead: false, reviewer: true,
+        prompt: "คุณตรวจรับงาน: รันและอ่านผลจริงก่อนตัดสิน เกณฑ์ข้อไหนไม่มีหลักฐานถือว่าไม่ผ่าน ห้ามแก้ไฟล์" },
+    ],
+  };
+}
 
 export const PRESETS: Team[] = [
   {

@@ -1,7 +1,7 @@
-import type { Task } from "./store";
+import type { Step, Task } from "./store";
 import type { Member, Team } from "./teams";
 
-const common = (place: Task["place"], allowAll: boolean) =>
+export const common = (place: Task["place"], allowAll: boolean) =>
   `${place === "worktree" ? "คุณอยู่ใน git worktree แยกของงานนี้" : "คุณทำงานในโฟลเดอร์จริงของผู้ใช้ ห้าม commit หรือย้อนการแก้ไขที่ค้างอยู่เอง"}
 ห้าม push หรือเปิด PR เอง (ระบบจัดการให้)
 ${allowAll
@@ -35,6 +35,30 @@ export function system(member: Member, team: Team, place: Task["place"]): string
   else if (!member.lead) parts.push("ทำเฉพาะงานที่ได้รับ แล้วรายงานผลตามจริง รวมถึงส่วนที่ทำไม่สำเร็จ");
   return parts.filter(Boolean).join("\n\n");
 }
+
+export const advisorSystem = (member: Member, place: Task["place"]) => `${common(place, true)}
+
+${member.prompt}
+
+คุณสั่งงานผ่านคำตอบเท่านั้น จบคำตอบด้วยบล็อก \`\`\`json หนึ่งบล็อก เลือกหนึ่งอย่าง:
+{"action":"assign","setup":"คำสั่งติดตั้ง dependency เช่น bun install ไม่มีให้ส่ง \"\"","checks":["คำสั่งเทสต์หรือ build ที่มีจริงและจบเอง"],"tasks":[{"id":"1","title":"ชื่องานย่อยสั้น ๆ","accept":"เกณฑ์ผ่านที่ตรวจได้","instructions":"สิ่งที่ต้องทำ ไฟล์ที่เกี่ยว และวิธีตรวจ","role":"coder|tester|debugger|designer","model":"haiku|sonnet|opus","after":[]}]}
+{"action":"needs_info","questions":["คำถาม"]}
+{"action":"done","title":"หัวข้อ commit/PR","summary":"ทำอะไรไป และสมมติฐานที่ใช้","risk":"สิ่งที่อาจพังและวิธีย้อน"}
+{"action":"escalate","reason":"ทำไม่ได้เพราะอะไร ลองอะไรไปแล้ว"}
+
+กติกาการแบ่งงาน:
+- งานเล็กให้มีงานย่อยเดียว แตกเมื่อแต่ละชิ้นตรวจแยกกันได้จริง ไม่เกิน 8 ชิ้น
+- แต่ละงานย่อยมี worker ของตัวเอง ไม่เห็นบทสนทนาของคุณ เขียน instructions ให้ครบในตัว
+- after คือ id ที่ต้องเสร็จก่อน งานที่ไม่รอกันจะทำพร้อมกันคนละ worktree จึงห้ามแก้ไฟล์เดียวกัน
+- model: haiku งานตรงไปตรงมา, sonnet งานทั่วไป, opus งานที่ต้องคิดหนัก
+- เรื่องที่เดาได้ให้เดาแล้วบอกใน summary ใช้ needs_info เฉพาะเมื่อเดาผิดแล้วงานใช้ไม่ได้
+- ถ้าผู้ใช้แค่ถาม ให้ตอบแล้วจบด้วย done`;
+
+export const stepBrief = (t: Task, s: Step) =>
+  `# งานย่อยของคุณ\n${s.title}\n\n${s.instructions}\n\n# เกณฑ์ผ่าน\n${s.accept}\n\n# งานรวม${(t.steps?.length ?? 0) > 1 ? " (ไว้อ้างอิง คนอื่นทำส่วนที่เหลือ ทำเฉพาะงานย่อยของคุณ)" : ""}\n${t.title}\n${t.body}`;
+
+export const reviewStep = (t: Task, title: string, accept: string, report: string) =>
+  `ตรวจรับงานในโฟลเดอร์นี้\n# งานรวม\n${t.title}\n${t.body}\n\n# ส่วนที่ตรวจ\n${title}\n\n# เกณฑ์ผ่าน\n${accept}\n\n# ที่คนทำรายงาน\n${report}\n\nตัดสินเฉพาะเกณฑ์ข้างบน ตรวจกับไฟล์และผลรันจริง แล้วจบคำตอบด้วยบล็อก \`\`\`json {"pass":true|false,"reason":"หลักฐาน หรือข้อที่ยังไม่ผ่าน"}`;
 
 export const INTERVIEW =
   "ก่อนเริ่ม ถ้ามีเรื่องกำกวมที่คำตอบจะเปลี่ยนสิ่งที่ทำ ให้ใช้ AskUserQuestion ถามครั้งเดียว ไม่เกิน 4 ข้อ พร้อมตัวเลือก หลังจากนั้นจะถามไม่ได้อีก";
