@@ -1,7 +1,18 @@
 const $ = (id) => document.getElementById(id);
 const STATE_TH = { busy: "กำลังทำ", idle: "ว่าง", waiting: "รอคุณตอบ", paused: "หยุดไว้ · รอข้อความถัดไป" };
 const STATE_CLASS = { busy: "ok", waiting: "warn", paused: "warn" };
-const TASK_MARK = { queued: "รอคิว", running: "กำลังทำ", done: "เสร็จ", pr: "เปิด PR แล้ว", escalated: "ต้องให้คนดู", stopped: "หยุด" };
+const TASK_MARK = { backlog: "เก็บไว้", queued: "รอคิว", running: "กำลังทำ", done: "รอรีวิว", pr: "เปิด PR แล้ว", escalated: "ต้องให้คนดู", stopped: "หยุด", closed: "เสร็จ" };
+const PRIORITY = { 1: "ด่วน", 2: "สูง", 3: "ปกติ", 4: "ต่ำ" };
+const STEP_MARK = { todo: "○", doing: "◐", done: "✓", failed: "✗" };
+/** drop: สถานะที่ได้เมื่อลากการ์ดมาวาง คอลัมน์ที่ไม่มีคือ AI ย้ายเอง */
+const COLUMNS = [
+  { id: "backlog", name: "Backlog", drop: "backlog" },
+  { id: "todo", name: "Todo", drop: "queued" },
+  { id: "doing", name: "กำลังทำ" },
+  { id: "you", name: "รอคุณ" },
+  { id: "review", name: "รีวิว" },
+  { id: "done", name: "เสร็จ", drop: "closed" },
+];
 const SESSION_TH = { busy: "กำลังทำ", idle: "ว่าง", waiting: "รอคุณตอบ" };
 
 let S = { projects: [], teams: [], roles: [], tasks: [], running: {}, terminals: { sessions: [], questions: [] } };
@@ -34,6 +45,9 @@ const clock = (ms) => new Date(ms).toLocaleTimeString("th-TH", { hour: "2-digit"
 const mark = (t) => (t.status === "queued" && t.waitUntil ? `รอ limit ถึง ${clock(t.waitUntil)}` : TASK_MARK[t.status]);
 const projectName = (id) => S.projects.find((p) => p.id === id)?.name ?? "";
 const visible = () => S.tasks.filter((t) => !$("project").value || t.projectId === $("project").value);
+const columnOf = (t) => t.status === "running" ? (S.running[t.id]?.questions.length ? "you" : "doing")
+  : { backlog: "backlog", queued: "todo", escalated: "you", stopped: "you", done: "review", pr: "review", closed: "done" }[t.status];
+const waitingOn = (t) => (t.blockedBy ?? []).map((id) => S.tasks.find((x) => x.id === id)).filter((x) => x && x.status !== "closed");
 const current = () => S.tasks.find((x) => x.id === selected);
 const options = (list, value) => {
   const el = list.map(([v, label]) => h("option", { value: v }, label));
@@ -103,73 +117,142 @@ function fill(el, children) {
   el.replaceChildren(...children);
 }
 
-/* ---------- แท็บทีม ---------- */
+/* ---------- บอร์ด ---------- */
+
+let dragging = null;
+const move = (taskId, to, before) => post("/api/tasks/move", { taskId, to, before });
+const priorityTag = (t) => h("span", { className: `tag p${t.priority ?? 3}` }, PRIORITY[t.priority ?? 3]);
 
 function card(t) {
-  const waiting = S.running[t.id]?.questions.length;
-  return h("button", { className: `task ${t.status}${t.id === selected ? " sel" : ""}`, onclick: () => open(t.id) },
-    t.title,
-    h("span", { className: "m" }, `${t.team.name} · ${projectName(t.projectId)} · ${mark(t)}`),
-    waiting ? h("span", { className: "m warn" }, `รอคุณตอบ ${waiting} ข้อ`) : null);
+  const asks = S.running[t.id]?.questions.length;
+  const blockers = waitingOn(t);
+  const steps = t.steps ?? [];
+  const note = asks ? `ถาม ${asks} ข้อ`
+    : blockers.length ? `รอ ${blockers.map((b) => b.key).join(", ")}`
+    : t.status === "queued" && t.waitUntil ? mark(t)
+    : ["escalated", "stopped"].includes(t.status) ? t.reason?.split("\n")[0]
+    : t.status === "pr" ? "เปิด PR แล้ว" : t.status === "done" ? t.reason ?? t.ws?.branch ?? "ตรวจแล้วกดปิดงาน" : null;
+  const el = h("button", { className: `card${t.id === selected ? " sel" : ""}`, onclick: () => open(t.id), draggable: t.status !== "running" },
+    h("span", { className: "line" }, h("span", { className: "m" }, t.key), priorityTag(t)),
+    h("span", { className: "title" }, t.title),
+    ...(steps.length > 1 ? steps.map((s) => h("span", { className: `step ${s.status}` },
+      `${STEP_MARK[s.status]} ${s.title}`, h("span", { className: "m" }, t.team.members.find((m) => m.id === s.id)?.model))) : []),
+    note ? h("span", { className: `m ${["pr", "done", "queued"].includes(t.status) && !asks ? "" : "warn"}` }, note) : null,
+    !$("project").value ? h("span", { className: "m" }, projectName(t.projectId)) : null);
+  el.ondragstart = (e) => { dragging = t.id; e.dataTransfer.setData("text/plain", t.id); };
+  el.ondragend = () => { dragging = null; schedule(); };
+  el.dataset.id = t.id;
+  return el;
+}
+
+function renderBoard() {
+  // วาดใหม่ระหว่างลากจะทำให้การลากหลุด
+  if (dragging) return;
+  const focused = document.activeElement?.dataset.id;
+  const list = visible();
+  const scroll = [...document.querySelectorAll("#board .cards")].map((el) => el.scrollTop);
+  $("board").replaceChildren(...COLUMNS.map((c) => {
+    const mine = list.filter((t) => columnOf(t) === c.id);
+    if (c.id === "done" || c.id === "review") mine.sort((a, b) => b.createdAt - a.createdAt);
+    const el = h("div", { className: "column" },
+      h("h2", {}, c.name, h("span", { className: "m" }, String(mine.length))),
+      h("div", { className: "cards" }, mine.map(card),
+        !mine.length && c.id === "todo" && !list.length ? h("p", { className: "m" }, "กด + งานใหม่ แล้ว AI จะหยิบไปทำ") : null));
+    if (c.drop) {
+      el.ondragover = (e) => { if (dragging) { e.preventDefault(); el.classList.add("over"); } };
+      el.ondragleave = (e) => { if (!el.contains(e.relatedTarget)) el.classList.remove("over"); };
+      el.ondrop = (e) => {
+        e.preventDefault();
+        const id = dragging;
+        dragging = null;
+        const before = e.target.closest(".card")?.dataset.id;
+        if (id && before !== id) move(id, c.drop, before);
+        else schedule();
+      };
+    }
+    return el;
+  }));
+  [...document.querySelectorAll("#board .cards")].forEach((el, i) => (el.scrollTop = scroll[i] ?? 0));
+  if (focused) document.querySelector(`#board [data-id="${focused}"]`)?.focus();
 }
 
 function renderTasks() {
-  const list = visible().slice().reverse();
-  $("queue").replaceChildren(...(list.length ? list.map(card) : [h("p", { className: "m" }, "ยังไม่มีงาน กด + สั่งงาน")]));
-
-  const asks = Object.entries(S.running).flatMap(([taskId, r]) => r.questions.map((q) => {
-    const t = S.tasks.find((x) => x.id === taskId);
-    const name = t?.team.members.find((m) => m.id === q.role)?.name ?? q.role;
-    return askBox(q, `${name} (${t?.title})`, "/api/answer");
-  }));
-  fill($("questions"), asks);
-
+  renderBoard();
   const t = current();
-  $("say").hidden = !t || t.status === "queued";
-  if (!t) {
-    $("head").replaceChildren(h("p", { className: "m" }, "เลือกงานทางซ้าย"));
-    $("members").replaceChildren();
-    $("summary").replaceChildren();
-    return;
-  }
+  $("panel").hidden = !t;
+  if (!t) return;
+
+  fill($("questions"), (S.running[t.id]?.questions ?? []).map((q) =>
+    askBox(q, t.team.members.find((m) => m.id === q.role)?.name ?? q.role, "/api/answer")));
+  $("say").hidden = ["queued", "backlog", "closed"].includes(t.status);
   renderHead(t);
+  renderSteps(t);
   renderMembers(t);
   const live = !!S.running[t.id];
   $("msg").placeholder = live ? "ส่งข้อความแทรก" : "ส่งข้อความเพื่อทำต่อ";
-  if ($("to").dataset.task !== t.id) {
-    $("to").dataset.task = t.id;
-    options(t.team.members.map((m) => [m.id, m.name]), t.team.members.find((m) => m.lead).id)($("to"));
+  // งานที่ AI จัดทีม ถ้าไม่ได้รันอยู่ Advisor เป็นคนรับข้อความ
+  const to = t.auto && !live ? t.team.members.filter((m) => m.lead) : t.team.members.filter((m) => m.id !== "reviewer" || !t.auto);
+  const key = `${t.id}:${to.map((m) => m.id)}`;
+  if ($("to").dataset.key !== key) {
+    const keep = $("to").dataset.key?.startsWith(`${t.id}:`) ? $("to").value : to.find((m) => m.lead)?.id;
+    $("to").dataset.key = key;
+    options(to.map((m) => [m.id, m.name]), keep)($("to"));
   }
   const s = t.summary;
-  $("summary").replaceChildren(s
-    ? h("dl", {}, [["ตอนนี้ทำอะไร", s.doing], ["ผลลัพธ์", s.result], ["ลองแล้วไม่เวิร์ค", s.failed]].flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, v)]))
-    : h("p", { className: "m" }, "ยังไม่มีสรุป (อัปเดตทุก 30 วินาที)"));
+  $("summary").replaceChildren(...(s
+    ? [h("h2", {}, "สรุป"), h("dl", {}, [["ตอนนี้ทำอะไร", s.doing], ["ผลลัพธ์", s.result], ["ลองแล้วไม่เวิร์ค", s.failed]].flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, v)]))]
+    : []));
+}
+
+let stepsKey = "";
+function renderSteps(t) {
+  const steps = t.steps ?? [];
+  const key = JSON.stringify([t.id, steps]);
+  if (key === stepsKey) return;
+  stepsKey = key;
+  const name = (id) => steps.find((s) => s.id === id)?.title ?? id;
+  $("steps").replaceChildren(...(steps.length ? [h("h2", {}, `งานย่อย ${steps.filter((s) => s.status === "done").length}/${steps.length}`),
+    h("ul", {}, steps.map((s) => h("li", { className: `step ${s.status}` },
+      `${STEP_MARK[s.status]} ${s.title}`,
+      h("span", { className: "m" }, `${s.id} · เกณฑ์ผ่าน: ${s.accept}${s.after.length ? ` · รอ ${s.after.map(name).join(", ")}` : ""}${s.attempts ? ` · ไม่ผ่าน ${s.attempts} ครั้ง` : ""}`))))] : []));
 }
 
 let headKey = "";
 function renderHead(t) {
-  const key = JSON.stringify([t.id, t.status, t.reason, t.prUrl, t.ws, t.round, t.plan, t.waitUntil]);
+  const others = S.tasks.filter((x) => x.projectId === t.projectId && x.id !== t.id && x.status !== "closed");
+  const key = JSON.stringify([t, others.map((x) => x.id), !!S.running[t.id]]);
   if (key === headKey) return;
   headKey = key;
   const safeUrl = t.prUrl?.startsWith("https://") ? t.prUrl : null;
   const where = t.place === "folder" ? "โฟลเดอร์จริง" : t.ws?.branch ?? "worktree แยก";
-  const rounds = t.status === "running" && t.team.members.length > 1 ? ` · รอบ ${t.round}/${t.team.maxRounds}` : "";
-  const active = t.status === "running" || t.status === "queued";
+  const rounds = !t.auto && t.status === "running" && t.team.members.length > 1 ? ` · รอบ ${t.round}/${t.team.maxRounds}` : "";
+  const busy = !!S.running[t.id] || t.status === "running";
+  const waiting = ["backlog", "queued"].includes(t.status);
+  const act = (label, onclick, className = "") => h("button", { type: "button", onclick, className }, label);
+
+  const priority = h("select", { ariaLabel: "ความสำคัญ", onchange: () => post("/api/tasks/update", { taskId: t.id, priority: priority.value }) });
+  options(Object.entries(PRIORITY), String(t.priority ?? 3))(priority);
+  const blocker = h("select", { ariaLabel: "รองาน", onchange: () => post("/api/tasks/update", { taskId: t.id, blockedBy: blocker.value ? [blocker.value] : [] }) });
+  options([["", "ไม่ต้องรองานอื่น"], ...others.map((x) => [x.id, `รอ ${x.key} ${x.title}`])], t.blockedBy?.[0] ?? "")(blocker);
+
   $("head").replaceChildren(...[
-    h("h2", {}, t.title),
-    h("span", { className: "m" }, `${mark(t)} · ${projectName(t.projectId)} · ${where}${rounds}${t.team.allowAll !== false ? " · allow all" : ""}`),
+    h("h2", {}, `${t.key} ${t.title}`),
+    h("span", { className: "m" }, `${mark(t)} · ${projectName(t.projectId)} · ${t.team.name} · ${where}${rounds}${t.team.allowAll !== false ? " · allow all" : ""}`),
     safeUrl ? h("a", { href: safeUrl, target: "_blank", rel: "noopener noreferrer" }, "เปิด PR ใน GitHub") : null,
-    t.reason ? h("p", { className: "bad" }, t.reason) : null,
+    t.reason ? h("p", { className: t.status === "done" ? "m" : "bad" }, t.reason) : null,
+    waiting ? h("div", { className: "row" }, priority, blocker) : null,
     t.body ? h("details", {}, h("summary", {}, "รายละเอียดงาน"), h("pre", {}, t.body)) : null,
+    t.results?.length ? h("details", {}, h("summary", {}, "ผลตรวจที่ stili รันเอง"), h("pre", {}, t.results.join("\n"))) : null,
     t.plan ? h("details", { open: t.status === "running" }, h("summary", {}, `แผน (${t.plan.stories.length})`),
       h("ol", {}, t.plan.stories.map((s) => h("li", {}, s.title, h("span", { className: "m" }, `เกณฑ์ผ่าน: ${s.accept}`)))),
       t.plan.checks.length ? h("pre", {}, t.plan.checks.join("\n")) : null) : null,
     h("div", { className: "row" },
-      active
-        ? h("button", { onclick: () => post("/api/stop", { taskId: t.id }) }, "หยุดงาน")
-        : h("button", { onclick: () => post("/api/requeue", { taskId: t.id }) }, "เริ่มใหม่ตั้งแต่ต้น"),
-      !active && t.status !== "pr" && t.ws?.branch
-        ? h("button", { onclick: () => post("/api/pr", { taskId: t.id }) }, "เปิด PR") : null),
+      t.status === "backlog" ? act("ให้ AI ทำเลย", () => move(t.id, "queued"), "pri") : null,
+      t.status === "queued" ? act("เก็บไว้ Backlog", () => move(t.id, "backlog")) : null,
+      busy || t.status === "queued" ? act("หยุดงาน", () => post("/api/stop", { taskId: t.id })) : null,
+      !busy && ["done", "pr", "escalated", "stopped"].includes(t.status) ? act("ปิดงาน (เสร็จ)", () => move(t.id, "closed"), t.status === "done" ? "pri" : "") : null,
+      !busy && !waiting ? act("เริ่มใหม่ตั้งแต่ต้น", () => post("/api/requeue", { taskId: t.id })) : null,
+      !busy && ["done", "escalated", "stopped"].includes(t.status) && t.ws?.branch ? act("เปิด PR", () => post("/api/pr", { taskId: t.id })) : null),
   ].filter(Boolean));
 }
 
@@ -180,6 +263,8 @@ function readable(text, members) {
       const v = JSON.parse(raw);
       const name = (to) => members.find((m) => m.id === to || m.name === to)?.name ?? to;
       if (v.action === "plan") return `☰ แผน:\n${v.stories.map((x, i) => `${i + 1}. ${x.title}`).join("\n")}`;
+      if (v.action === "assign") return `☰ แบ่งงาน:\n${v.tasks.map((x) => `→ ${x.title} (${x.model})`).join("\n")}`;
+      if (v.action === "needs_info") return `? ขอข้อมูลเพิ่ม:\n${v.questions.join("\n")}`;
       if (v.action === "dispatch") return v.tasks.map((x) => `→ ส่งให้ ${name(x.to)}: ${x.instructions}`).join("\n");
       if (v.action === "done") return `✓ ปิดงาน: ${v.summary}`;
       if (v.action === "escalate") return `! ส่งให้คนดู: ${v.reason}`;
@@ -192,7 +277,9 @@ function renderMembers(t) {
   const run = S.running[t.id];
   const scroll = Object.fromEntries([...document.querySelectorAll(".log")].map((el) =>
     [el.dataset.key, el.scrollTop + el.clientHeight >= el.scrollHeight - 8 ? null : el.scrollTop]));
-  $("members").replaceChildren(...t.team.members.map((m) => {
+  // ทีมที่ AI จัดมีได้หลายตัว แสดงเฉพาะที่เคยทำงานหรือกำลังทำ
+  const shown = t.auto ? t.team.members.filter((m) => m.lead || run?.agents[m.id] && run.agents[m.id] !== "idle" || logs.some((e) => e.role === m.id)) : t.team.members;
+  $("members").replaceChildren(...shown.map((m) => {
     const state = run?.agents[m.id] ?? "idle";
     const othersBusy = run && Object.entries(run.agents).some(([id, s]) => id !== m.id && s === "busy");
     const label = state === "idle" && m.lead && othersBusy ? "รอลูกทีม" : STATE_TH[state];
@@ -255,13 +342,24 @@ function renderTerminals() {
 
 /* ---------- โครงหน้า ---------- */
 
+function renderProjects() {
+  const saved = $("project").dataset.filled ? $("project").value : localStorage.getItem("stili.project");
+  // โปรเจกต์ที่มี claude เปิดอยู่ขึ้นก่อน
+  const sorted = [...S.projects].sort((a, b) => Number(b.open) - Number(a.open) || a.name.localeCompare(b.name));
+  const list = [...sorted.map((p) => [p.id, `${p.open ? "● " : ""}${p.name}`]), ["", "ทุกโปรเจกต์"]];
+  const key = JSON.stringify(list);
+  if ($("project").dataset.filled === key) return;
+  // ครั้งแรกเลือกตัวบนสุด ซึ่งคือโปรเจกต์ที่เปิดอยู่
+  options(list, saved ?? list[0][0])($("project"));
+  if (S.projects.length) $("project").dataset.filled = key;
+}
+
 function render() {
-  const keep = $("project").value;
-  options([["", "ทุกโปรเจกต์"], ...S.projects.map((p) => [p.id, p.name])], keep)($("project"));
+  renderProjects();
   const asking = S.terminals.questions.length;
   $("tabTerm").textContent = `Terminal ${S.terminals.sessions.length}${asking ? ` · รอคุณ ${asking}` : ""}`;
   const teamAsking = Object.values(S.running).reduce((n, r) => n + r.questions.length, 0);
-  $("tabTasks").textContent = `ทีม${teamAsking ? ` · รอคุณ ${teamAsking}` : ""}`;
+  $("tabTasks").textContent = `บอร์ด${teamAsking ? ` · รอคุณ ${teamAsking}` : ""}`;
   $("tabTasks").ariaPressed = String(view === "tasks");
   $("tabTerm").ariaPressed = String(view === "terminals");
   $("tasks").hidden = view !== "tasks";
@@ -287,7 +385,7 @@ async function refresh() {
 }
 
 async function open(id) {
-  selected = id; logs = []; headKey = "";
+  selected = id; logs = []; headKey = ""; stepsKey = "";
   history.replaceState(null, "", id ? `#${id}` : "/");
   if (id) {
     const got = await (await fetch(`/api/log?task=${encodeURIComponent(id)}`)).json();
@@ -305,39 +403,53 @@ function show(next) {
 
 $("tabTasks").onclick = () => show("tasks");
 $("tabTerm").onclick = () => show("terminals");
-$("project").onchange = render;
+$("project").onchange = () => { localStorage.setItem("stili.project", $("project").value); render(); };
+$("closePanel").onclick = () => open(null);
+document.addEventListener("keydown", (e) => {
+  const typing = e.target.closest("input,textarea,select,dialog");
+  if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.code === "KeyC") { e.preventDefault(); $("addTask").click(); }
+  if (e.key === "Escape" && selected) open(null);
+});
 $("say").onsubmit = async (e) => {
   e.preventDefault();
   if (await post("/api/say", { taskId: selected, member: $("to").value, text: $("msg").value })) $("msg").value = "";
 };
 
-/* ---------- กล่องสั่งงานและโปรเจกต์ ---------- */
+/* ---------- กล่องงานใหม่และโปรเจกต์ ---------- */
 
-function placeFor(projectId) {
+function fillForProject(projectId) {
   const git = S.projects.find((p) => p.id === projectId)?.git !== false;
   $("placeTree").disabled = !git;
   if (!git) $("placeFolder").checked = true;
+  const open = S.tasks.filter((t) => t.projectId === projectId && t.status !== "closed");
+  options([["", "ไม่ต้องรอ"], ...open.map((t) => [t.id, `${t.key} ${t.title}`])], "")($("taskBlocker"));
 }
-$("taskProject").onchange = () => placeFor($("taskProject").value);
+$("taskProject").onchange = () => fillForProject($("taskProject").value);
 $("addTask").onclick = () => {
   if (!S.projects.length) return fail("เพิ่มโปรเจกต์ก่อน");
-  options(S.teams.map((t) => [t.id, `${t.name} (${t.members.length})`]), $("taskTeam").value)($("taskTeam"));
+  options([["", "ให้ AI จัดทีมเอง"], ...S.teams.map((t) => [t.id, `${t.name} (${t.members.length})`])], "")($("taskTeam"));
   options(S.projects.map((p) => [p.id, p.name]), $("project").value || $("taskProject").value)($("taskProject"));
-  placeFor($("taskProject").value);
+  fillForProject($("taskProject").value);
   $("taskDialog").returnValue = "";
   $("taskDialog").showModal();
 };
 $("taskDialog").onclose = async () => {
-  if ($("taskDialog").returnValue !== "ok") return;
+  const choice = $("taskDialog").returnValue;
+  if (choice !== "ok" && choice !== "backlog") return;
   const r = await send("/api/tasks", {
-    projectId: $("taskProject").value, teamId: $("taskTeam").value, title: $("taskTitle").value, body: $("taskBody").value, interview: $("taskInterview").checked,
-    place: $("placeFolder").checked ? "folder" : "worktree",
+    projectId: $("taskProject").value, teamId: $("taskTeam").value, title: $("taskTitle").value, body: $("taskBody").value,
+    priority: $("taskPriority").value, blockedBy: $("taskBlocker").value ? [$("taskBlocker").value] : [], backlog: choice === "backlog",
+    interview: $("taskInterview").checked, place: $("placeFolder").checked ? "folder" : "worktree",
   });
   fail(r.error);
   if (!r.ok) return;
   $("taskTitle").value = $("taskBody").value = "";
+  $("taskPriority").value = "3";
   view = "tasks";
-  open(r.data.id);
+  // ให้เห็นการ์ดใหม่บนบอร์ดแม้กำลังกรองโปรเจกต์อื่น
+  if ($("project").value && $("project").value !== r.data.projectId) $("project").value = r.data.projectId;
+  render();
 };
 $("addProject").onclick = () => { $("projectDialog").returnValue = ""; $("projectDialog").showModal(); };
 $("projectDialog").onclose = async () => {

@@ -9,36 +9,32 @@
 <body>
 <header>
   <b>stili</b>
+  <select id="project" aria-label="โปรเจกต์"></select>
   <nav>
-    <button id="tabTasks" class="tab">ทีม</button>
+    <button id="tabTasks" class="tab">บอร์ด</button>
     <button id="tabTerm" class="tab">Terminal</button>
   </nav>
   <span class="sp"></span>
-  <button id="manage">จัดการทีม</button>
   <button id="addProject">+ โปรเจกต์</button>
-  <button id="addTask" class="pri">+ สั่งงาน</button>
+  <button id="addTask" class="pri" title="กด C">+ งานใหม่</button>
 </header>
 <div id="error" role="alert" hidden></div>
 
 <main id="tasks">
-  <section>
-    <select id="project" aria-label="โปรเจกต์"></select>
-    <div id="queue"></div>
-  </section>
-  <section>
+  <div id="board"></div>
+  <aside id="panel" aria-label="รายละเอียดงาน" hidden>
+    <div class="row"><span class="sp"></span><button id="closePanel">ปิดแผง</button></div>
+    <div id="questions"></div>
     <div id="head"></div>
+    <div id="steps"></div>
     <div id="members"></div>
     <form id="say" hidden>
       <select id="to" aria-label="ส่งถึง"></select>
       <input id="msg" aria-label="ข้อความ" required autocomplete="off">
       <button class="pri">ส่ง</button>
     </form>
-  </section>
-  <section>
-    <div id="questions"></div>
-    <h2>สรุป</h2>
     <div id="summary"></div>
-  </section>
+  </aside>
 </main>
 
 <main id="terminals" hidden>
@@ -48,18 +44,30 @@
 
 <dialog id="taskDialog">
   <form method="dialog">
-    <h2>สั่งงาน</h2>
-    <label>ทีมหรือ agent<select id="taskTeam" required></select></label>
+    <h2>งานใหม่</h2>
     <label>โปรเจกต์<select id="taskProject" required></select></label>
-    <label>งาน<input id="taskTitle" required></label>
-    <label>รายละเอียด<textarea id="taskBody" rows="6"></textarea></label>
-    <fieldset>
-      <legend>ทำที่</legend>
-      <label class="inline"><input type="radio" name="place" value="worktree" id="placeTree" checked> worktree แยก</label>
-      <label class="inline"><input type="radio" name="place" value="folder" id="placeFolder"> โฟลเดอร์จริง</label>
-    </fieldset>
-    <label class="inline"><input type="checkbox" id="taskInterview"> ถามก่อนเริ่ม ถ้างานยังกำกวม</label>
-    <menu><button value="cancel" formnovalidate>ยกเลิก</button><button value="ok" class="pri">สั่งงาน</button></menu>
+    <label>ชื่องาน<input id="taskTitle" required autofocus></label>
+    <label>รายละเอียด<textarea id="taskBody" rows="6" placeholder="ยิ่งบอกชัดว่าเสร็จแล้วต้องเป็นอย่างไร AI ยิ่งทำได้ตรง"></textarea></label>
+    <div class="cols">
+      <label>ความสำคัญ<select id="taskPriority"><option value="1">ด่วน</option><option value="2">สูง</option><option value="3" selected>ปกติ</option><option value="4">ต่ำ</option></select></label>
+      <label>รองานนี้เสร็จก่อน<select id="taskBlocker"></select></label>
+    </div>
+    <details>
+      <summary>เพิ่มเติม</summary>
+      <label>ทีม<select id="taskTeam"></select></label>
+      <button type="button" id="manage">จัดการทีมที่บันทึกไว้</button>
+      <fieldset>
+        <legend>ทำที่</legend>
+        <label class="inline"><input type="radio" name="place" value="worktree" id="placeTree" checked> worktree แยก</label>
+        <label class="inline"><input type="radio" name="place" value="folder" id="placeFolder"> โฟลเดอร์จริง</label>
+      </fieldset>
+      <label class="inline"><input type="checkbox" id="taskInterview"> ถามก่อนเริ่ม ถ้างานยังกำกวม</label>
+    </details>
+    <menu>
+      <button value="cancel" formnovalidate>ยกเลิก</button>
+      <button value="backlog">เก็บไว้ก่อน</button>
+      <button value="ok" class="pri">ให้ AI ทำเลย</button>
+    </menu>
   </form>
 </dialog>
 
