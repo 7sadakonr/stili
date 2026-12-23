@@ -19,7 +19,7 @@ main{flex:1;display:grid;gap:12px;padding:12px;min-height:0}
 section{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;overflow:auto;min-height:0}
 h2{font-size:13px;margin-bottom:8px}
 .task{display:block;width:100%;text-align:left;border:1px solid var(--line);border-radius:6px;padding:8px 10px;margin-bottom:8px;overflow-wrap:anywhere}
-.task.sel{border-color:var(--acc);box-shadow:inset 3px 0 var(--acc)}
+.task.sel{border-color:var(--acc);background:color-mix(in srgb,var(--acc) 10%,var(--panel))}
 .m{color:var(--mute);font-size:12px;display:block}
 header .m{display:inline}
 .ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}
@@ -33,7 +33,7 @@ pre{font:12px/1.6 ui-monospace,Menlo,monospace;white-space:pre-wrap;overflow-wra
 .ask{border:2px solid var(--warn);border-radius:8px;padding:10px;margin-bottom:12px}
 .ask pre{margin:6px 0;max-height:200px;overflow:auto}
 .opt{display:block;width:100%;text-align:left;margin-top:6px}
-.opt[aria-pressed=true]{border-color:var(--acc);box-shadow:inset 3px 0 var(--acc)}
+.opt[aria-pressed=true]{border-color:var(--acc);background:color-mix(in srgb,var(--acc) 10%,var(--panel))}
 .ask input{width:100%;margin-top:6px}
 .row{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}
 #say{display:flex;gap:8px}#msg{flex:1;min-width:0}
