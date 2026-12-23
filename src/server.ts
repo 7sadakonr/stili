@@ -1,126 +1,176 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as git from "./git";
-import type { Role } from "./policy";
 import { Run, type Deps } from "./runner";
+import { Terminals } from "./sessions";
 import * as store from "./store";
 import { summarize } from "./summarizer";
+import * as teams from "./teams";
 
-const ROLES = ["orchestrator", "worker", "advisor"];
 const WEB = join(import.meta.dir, "..", "web");
 const FILES: Record<string, string> = { "/": "index.html", "/app.js": "app.js", "/style.css": "style.css" };
 
-export function createServer(opts: { port: number; token: string; deps?: Partial<Deps>; poll?: boolean }) {
-  let run: Run | null = null;
-  let fresh: { role: string; kind: string; text: string }[] = [];
-  let history: typeof fresh = [];
+interface Live { run: Run; fresh: any[]; history: any[]; summarizing: boolean }
+
+export function createServer(opts: { port: number; token: string; deps?: Partial<Deps>; list?: ConstructorParameters<typeof Terminals>[0]["list"] }) {
+  const live = new Map<string, Live>();
   const clients = new Set<ReadableStreamDefaultController>();
-  let issueError = "";
 
   const emit = (type: string, data: any) => {
-    if (type === "event") { fresh.push(data); history.push(data); history = history.slice(-60); }
     const msg = `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
     for (const c of clients) try { c.enqueue(msg); } catch { clients.delete(c); }
   };
+  const changed = () => emit("state", {});
 
   const notify = (text: string) => {
     if (process.platform !== "darwin" || opts.deps) return;
     Bun.spawn(["osascript", "-e", "on run a", "-e", 'display notification (item 1 of a) with title "stili"', "-e", "end run", text]);
   };
 
-  async function tick() {
-    if (run || !store.config().loop) return;
-    const task = store.allTasks().find((t) => t.status === "queued");
-    const project = task && store.project(task.projectId);
-    if (!task || !project) return;
-    fresh = []; history = [];
-    const current = (run = new Run(task, project, {
+  async function refreshSummary(l: Live) {
+    if (l.summarizing || opts.deps || !l.fresh.length) return;
+    l.summarizing = true;
+    l.fresh = [];
+    const s = await summarize(l.run.task.title, l.history).catch(() => null);
+    l.summarizing = false;
+    if (s) { Object.assign(l.run.task, store.updateTask(l.run.task.id, { summary: s })); changed(); }
+  }
+
+  const terminals = new Terminals({
+    changed,
+    list: opts.list,
+    exclude: () => new Set(store.allTasks().flatMap((t) => Object.values(t.sessions ?? {}))),
+  });
+
+  function start(task: store.Task, project: store.Project) {
+    const l: Live = { fresh: [], history: [], summarizing: false } as any;
+    l.run = new Run(task, project, {
       ...opts.deps,
-      emit: (type, data) => {
+      emit: (type, data: any) => {
+        if (type === "event") { l.fresh.push(data); l.history = [...l.history, data].slice(-60); }
         emit(type, data);
-        if (type === "question") notify(`รอคุณตอบ: ${task.title}`);
+        if (type === "question") notify(`รอคุณตอบ: ${data.task}`);
       },
-    }));
-    current.start().finally(async () => {
-      if (current.task.status === "escalated") notify(`ต้องให้คนดู: ${task.title}`);
-      await refreshSummary(current);
-      run = null;
-      emit("state", {});
     });
-    emit("state", {});
+    live.set(task.id, l);
+    l.run.start().finally(async () => {
+      if (l.run.task.status === "escalated") notify(`ต้องให้คนดู: ${task.title}`);
+      else if (["done", "pr"].includes(l.run.task.status)) notify(`เสร็จแล้ว: ${task.title}`);
+      // เอาออกก่อนสรุป ข้อความที่ส่งตอนนี้ต้องเปิดรอบใหม่ ไม่ใช่ไปถึง agent ที่ปิดแล้ว
+      live.delete(task.id);
+      changed();
+      await refreshSummary(l);
+    });
+    changed();
   }
 
-  let summarizing = false;
-  async function refreshSummary(r: Run) {
-    if (summarizing || opts.deps || !fresh.length) return;
-    summarizing = true;
-    fresh = [];
-    const s = await summarize(r.task.title, history).catch(() => null);
-    summarizing = false;
-    if (s) { Object.assign(r.task, store.updateTask(r.task.id, { summary: s })); emit("state", {}); }
-  }
-
-  async function pollIssues() {
-    if (!store.config().loop) return;
-    for (const p of store.projects()) {
-      try {
-        const issues = await git.labeledIssues(p, store.config().label);
-        const seen = new Set(store.tasks(p).map((t) => t.issue));
-        for (const i of issues) if (!seen.has(i.number)) store.addTask(p, { title: i.title, body: i.body, source: "github", issue: i.number });
-        if (issues.length) emit("state", {});
-      } catch (e) {
-        issueError = `${p.name}: ${(e as Error).message}`; // repo ที่ไม่มี GitHub remote ยังใช้คิวจากเว็บได้
-      }
+  function tick() {
+    const max = store.config().maxTasks;
+    for (const task of store.allTasks().filter((t) => t.status === "queued")) {
+      if (live.size >= max) return;
+      if (live.has(task.id)) continue;
+      // โฟลเดอร์จริงแก้ได้ทีละงาน
+      if (task.place === "folder" && [...live.values()].some((l) => l.run.task.projectId === task.projectId && l.run.task.place === "folder")) continue;
+      const project = store.project(task.projectId);
+      if (project) start(task, project);
     }
   }
 
   // งานที่ค้างเป็น running จาก server ตัวก่อน
   for (const t of store.allTasks().filter((t) => t.status === "running"))
-    store.updateTask(t.id, { status: "stopped", reason: "server ถูกปิดระหว่างทำงาน กดเข้าคิวใหม่ได้" });
+    store.updateTask(t.id, { status: "stopped", reason: "server ถูกปิดระหว่างทำงาน ส่งข้อความเพื่อทำต่อได้" });
 
-  const timers = [setInterval(tick, 1500), setInterval(() => run && refreshSummary(run), 30_000)];
-  if (opts.poll !== false) { timers.push(setInterval(pollIssues, 60_000)); pollIssues(); }
+  const timers = [
+    setInterval(tick, 1000),
+    setInterval(() => live.forEach(refreshSummary), 30_000),
+    setInterval(() => clients.size && terminals.refresh(), 3000),
+  ];
 
   const state = () => ({
     projects: store.projects(),
+    teams: teams.teams(),
     tasks: store.allTasks(),
-    config: store.config(),
-    running: run ? { taskId: run.task.id, agents: run.states(), questions: run.questions } : null,
-    issueError,
+    running: Object.fromEntries([...live].map(([id, l]) => [id, { agents: l.run.states(), questions: l.run.questions }])),
+    terminals: { sessions: terminals.view(), questions: terminals.questions },
   });
 
   const json = (v: unknown, status = 200) => Response.json(v as any, { status });
+  const ok = () => { changed(); return json({ ok: true }); };
 
-  async function api(path: string, body: any): Promise<Response> {
-    if (path === "/api/projects") return json(store.addProject(String(body.path)));
+  async function api(path: string, body: any, signal: AbortSignal): Promise<Response> {
+    if (path === "/api/hook") {
+      if (typeof body.config_dir === "string") store.rememberConfigDir(body.config_dir);
+      return json({ output: await terminals.hook(body, signal, clients.size > 0) });
+    }
+    if (path === "/api/term/message") {
+      const text = String(body.text ?? "").trim();
+      if (!text) return json({ error: "ข้อความว่าง" }, 400);
+      terminals.say(String(body.sessionId), text.slice(0, 4000));
+      return json({ ok: true });
+    }
+    if (path === "/api/term/answer")
+      return terminals.answer(String(body.id), body) ? json({ ok: true }) : json({ error: "คำถามนี้ปิดแล้ว" }, 404);
+    if (path === "/api/projects") { store.addProject(String(body.path)); return ok(); }
+    if (path === "/api/teams") { const t = teams.saveTeam(body); changed(); return json(t); }
+    if (path === "/api/teams/delete") { teams.deleteTeam(String(body.id)); return ok(); }
     if (path === "/api/tasks") {
       const p = store.project(body.projectId);
-      if (!p) return json({ error: "ไม่พบโปรเจกต์" }, 404);
-      const t = store.addTask(p, { title: String(body.title ?? ""), body: String(body.body ?? ""), source: "web" });
-      emit("state", {});
+      const team = teams.team(String(body.teamId ?? ""));
+      if (!p || !team) return json({ error: "ไม่พบโปรเจกต์หรือทีม" }, 404);
+      const t = store.addTask(p, {
+        title: String(body.title ?? ""), body: String(body.body ?? ""), source: "web", team,
+        place: body.place === "folder" ? "folder" : body.place === "worktree" ? "worktree" : undefined,
+      });
+      tick();
+      changed();
       return json(t);
     }
-    if (path === "/api/loop") { store.saveConfig({ loop: !!body.on }); emit("state", {}); return json({ ok: true }); }
-    if (path === "/api/requeue") {
-      if (run?.task.id === body.taskId) return json({ error: "งานกำลังรัน" }, 409);
-      store.updateTask(body.taskId, { status: "queued", reason: undefined });
-      emit("state", {});
-      return json({ ok: true });
+    if (path === "/api/answer") {
+      for (const l of live.values()) if (l.run.answer(String(body.id), body)) return json({ ok: true });
+      return json({ error: "คำถามนี้ปิดแล้ว" }, 404);
     }
+
+    const task = store.findTask(String(body.taskId ?? ""));
+    if (!task) return json({ error: "ไม่พบงาน" }, 404);
+    const run = live.get(task.id)?.run;
     if (path === "/api/stop") {
-      if (run?.task.id === body.taskId) run!.stop();
-      else store.updateTask(body.taskId, { status: "stopped", reason: "ผู้ใช้สั่งหยุด" });
-      emit("state", {});
-      return json({ ok: true });
+      if (run) run.stop();
+      else if (task.status === "queued") store.updateTask(task.id, { status: "stopped", reason: "ผู้ใช้สั่งหยุด" });
+      return ok();
     }
-    if (!run) return json({ error: "ไม่มีงานที่กำลังรัน" }, 409);
-    if (path === "/api/answer") return run.answer(body.id, body) ? json({ ok: true }) : json({ error: "คำถามนี้ปิดแล้ว" }, 404);
+    if (path === "/api/requeue") {
+      if (run) return json({ error: "งานกำลังรัน" }, 409);
+      store.updateTask(task.id, { status: "queued", reason: undefined, sessions: {}, followup: undefined });
+      tick();
+      return ok();
+    }
     if (path === "/api/say" || path === "/api/interrupt") {
-      if (run.task.id !== body.taskId || !ROLES.includes(body.role)) return json({ error: "ไม่พบ agent" }, 404);
-      if (path === "/api/say") run.say(body.role as Role, String(body.text));
-      else run.interrupt(body.role as Role);
-      emit("state", {});
-      return json({ ok: true });
+      const member = task.team.members.find((m) => m.id === body.member);
+      if (!member) return json({ error: "ไม่พบสมาชิก" }, 404);
+      if (path === "/api/interrupt") {
+        if (!run) return json({ error: "งานไม่ได้รันอยู่" }, 409);
+        run.interrupt(member.id);
+        return ok();
+      }
+      const text = String(body.text ?? "").trim();
+      if (!text) return json({ error: "ข้อความว่าง" }, 400);
+      if (run) run.say(member.id, text);
+      else if (task.status === "queued") return json({ error: "งานยังรอคิว" }, 409);
+      else {
+        // งานจบแล้ว: เปิดต่อด้วย session เดิม
+        store.updateTask(task.id, { status: "queued", followup: { member: member.id, text } });
+        tick();
+      }
+      return ok();
+    }
+    if (path === "/api/pr") {
+      const p = store.project(task.projectId);
+      if (run || !p) return json({ error: "งานกำลังรัน" }, 409);
+      if (task.place !== "worktree" || !task.ws?.branch) return json({ error: "งานนี้ไม่มี branch" }, 400);
+      if (!existsSync(task.ws.dir)) return json({ error: "ไม่พบ worktree ของงาน" }, 409);
+      const url = await (opts.deps?.openPr ?? git.openPr)(task.ws, task, task.title, task.summary?.result ?? task.title);
+      store.updateTask(task.id, { status: "pr", prUrl: url, reason: undefined });
+      return ok();
     }
     return json({ error: "not found" }, 404);
   }
@@ -146,7 +196,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
         const origin = req.headers.get("origin");
         if ((origin && origin !== `http://${host}`) || !req.headers.get("content-type")?.startsWith("application/json"))
           return json({ error: "forbidden" }, 403);
-        try { return await api(url.pathname, await req.json()); } catch (e) { return json({ error: (e as Error).message }, 400); }
+        try { return await api(url.pathname, await req.json(), req.signal); } catch (e) { return json({ error: (e as Error).message }, 400); }
       }
       if (url.pathname === "/api/state") return json(state());
       if (url.pathname === "/api/log") {
@@ -154,12 +204,12 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
         const p = t && store.project(t.projectId);
         if (!t || !p) return json([]);
         const f = join(store.stiliDir(p), "logs", `${t.id}.jsonl`);
-        return json(existsSync(f) ? readFileSync(f, "utf8").trim().split("\n").slice(-300).map((l) => JSON.parse(l)) : []);
+        return json(existsSync(f) ? readFileSync(f, "utf8").trim().split("\n").slice(-500).map((l) => JSON.parse(l)) : []);
       }
       if (url.pathname === "/api/stream") {
         let me: ReadableStreamDefaultController;
         return new Response(
-          new ReadableStream({ start(c) { me = c; clients.add(c); c.enqueue(": ok\n\n"); }, cancel() { clients.delete(me); } }),
+          new ReadableStream({ start(c) { me = c; clients.add(c); c.enqueue(": ok\n\n"); terminals.refresh(); }, cancel() { clients.delete(me); } }),
           { headers: { "content-type": "text/event-stream", "cache-control": "no-cache" } },
         );
       }
@@ -172,6 +222,6 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
   return {
     port: server.port!,
     tick,
-    stop() { timers.forEach(clearInterval); run?.stop("server ปิด"); server.stop(true); },
+    stop() { timers.forEach(clearInterval); live.forEach((l) => l.run.stop("server ปิด")); server.stop(true); },
   };
 }

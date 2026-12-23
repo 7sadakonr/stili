@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { ClaudeAgent, childEnv, type AgentEvent } from "../src/agent";
+import { ClaudeAgent, childEnv, type AgentEvent, type AgentOptions } from "../src/agent";
 import { saveConfig } from "../src/store";
 
 // claude จำลองที่พูด protocol stream-json
@@ -14,24 +14,33 @@ for await (const line of console) {
     if (m.message.content === "hang") { out({ type: "assistant", message: { content: [{ type: "text", text: "คิดอยู่" }] } }); continue; }
     out({ type: "control_request", request_id: "r1", request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: "ls" } } });
   }
-  if (m.type === "control_response") out({ type: "result", subtype: "success", result: "got " + m.response.response.behavior });
+  if (m.type === "control_response") out({ type: "result", subtype: "success", session_id: "sess-1", result: "got " + m.response.response.behavior + " " + process.argv.slice(2).includes("--resume") + " " + process.env.STILI_AGENT });
   if (m.request?.subtype === "interrupt") out({ type: "result", subtype: "error_during_execution", is_error: true });
 }
 `;
 
-function agent(events: AgentEvent[] = []) {
+function agent(events: AgentEvent[] = [], extra: Partial<AgentOptions> = {}) {
   const bin = join(mkdtempSync(join(tmpdir(), "stili-ag-")), "claude");
   writeFileSync(bin, FAKE);
   chmodSync(bin, 0o755);
   return new ClaudeAgent({
     role: "worker", cwd: tmpdir(), model: "haiku", compact: 400000, system: "",
     onEvent: (e) => events.push(e), onTool: async (r) => ({ behavior: "allow", updatedInput: r.input }),
+    ...extra,
   }, bin);
 }
 
 test("ask answers permission requests and returns the result", async () => {
   const a = agent();
-  expect(await a.ask("go")).toBe("got allow");
+  expect(await a.ask("go")).toBe("got allow false 1");
+  a.kill();
+});
+
+test("resume passes the saved session and reports the current one", async () => {
+  let saved = "";
+  const a = agent([], { resume: "old", onSession: (id) => (saved = id) });
+  expect(await a.ask("go")).toBe("got allow true 1");
+  expect(saved).toBe("sess-1");
   a.kill();
 });
 
@@ -44,8 +53,9 @@ test("interrupt keeps the ask open until the next user message finishes", async 
   a.interrupt();
   while (a.busy) await Bun.sleep(10);
   expect(result).toBe("");
+  expect(a.paused).toBe(true);
   a.say("ทำต่อ");
-  expect(await p).toBe("got allow");
+  expect(await p).toContain("got allow");
   a.kill();
 });
 

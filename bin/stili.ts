@@ -1,7 +1,6 @@
 #!/usr/bin/env bun
 import { openSync, mkdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { createServer } from "../src/server";
 import * as store from "../src/store";
 
 const serverFile = () => join(store.home(), "server.json");
@@ -18,15 +17,42 @@ async function alive(): Promise<Info | null> {
 const link = (i: Info) => `http://127.0.0.1:${i.port}/?token=${i.token}`;
 const flag = (args: string[], name: string) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
 
+/** hook ของ Claude Code: ส่งเหตุการณ์ให้ server ทุกความผิดพลาดต้องเงียบ terminal ต้องทำงานต่อได้ */
+async function hook() {
+  // agent ของ stili เองและการรันแบบไม่โต้ตอบไม่ต้องเชื่อม
+  if (process.env.STILI_AGENT || process.env.CLAUDE_CODE_ENTRYPOINT?.startsWith("sdk")) return;
+  const info = store.readJson<Info | null>(serverFile(), null);
+  if (!info) return;
+  const i = JSON.parse(await Bun.stdin.text());
+  const res = await fetch(`http://127.0.0.1:${info.port}/api/hook`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${info.token}`, "content-type": "application/json" },
+    // ส่งเฉพาะที่ใช้ ผลของ tool อาจใหญ่มาก
+    body: JSON.stringify({
+      hook_event_name: i.hook_event_name, session_id: i.session_id, cwd: i.cwd, agent_id: i.agent_id,
+      tool_name: i.tool_name, tool_input: i.tool_input, last_assistant_message: i.last_assistant_message?.slice(0, 300),
+      config_dir: process.env.CLAUDE_CONFIG_DIR ?? "",
+    }),
+    signal: AbortSignal.timeout(i.hook_event_name === "PermissionRequest" ? 3_500_000 : 4000),
+    timeout: false,
+  } as RequestInit);
+  const { output } = (await res.json()) as { output?: object | null };
+  if (output) console.log(JSON.stringify(output));
+}
+
 async function main([cmd, ...args]: string[]) {
-  if (cmd === "serve") {
+  if (cmd === "hook") {
+    await hook().catch(() => {});
+  } else if (cmd === "serve") {
+    const { createServer } = await import("../src/server");
     const info = { pid: process.pid, port: Number(flag(args, "--port") ?? process.env.STILI_PORT ?? 4777), token: crypto.randomUUID().replaceAll("-", "") };
     const s = createServer(info);
     store.writeJson(serverFile(), { ...info, port: s.port });
     console.log(link({ ...info, port: s.port }));
     for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, () => { s.stop(); process.exit(0); });
   } else if (cmd === "open") {
-    try { console.log(`เพิ่มโปรเจกต์: ${store.addProject(process.cwd()).name}`); }
+    store.rememberConfigDir(process.env.CLAUDE_CONFIG_DIR ?? "");
+    try { console.log(`เพิ่มโปรเจกต์: ${store.addProject(process.cwd(), { gitOnly: true }).name}`); }
     catch { console.log("โฟลเดอร์นี้ไม่ใช่ git repo เพิ่มโปรเจกต์จากหน้าเว็บได้"); }
     let info = await alive();
     if (!info) {
@@ -38,19 +64,23 @@ async function main([cmd, ...args]: string[]) {
     }
     console.log(link(info));
     if (!args.includes("--no-browser")) Bun.spawn([process.platform === "darwin" ? "open" : "xdg-open", link(info)]);
-  } else if (cmd === "bug") {
-    // stdin: บรรทัดแรกเป็นหัวข้อ ที่เหลือเป็นรายละเอียด
-    const [first = "", ...rest] = args.length ? [] : (await Bun.stdin.text()).trim().split("\n");
-    const input = args.length ? { title: args[0]!, body: flag(args, "--body") ?? "" } : { title: first, body: rest.join("\n").trim() };
-    const t = store.addTask(store.addProject(process.cwd()), { ...input, source: "cli" });
-    console.log(`เข้าคิวแล้ว ${t.id}: ${t.title}`);
+  } else if (cmd === "run") {
+    // stdin: บรรทัดแรกชื่อทีม บรรทัดสองหัวข้อ ที่เหลือรายละเอียด
+    const [name = "", title = "", ...rest] = (await Bun.stdin.text()).trim().split("\n");
+    const { team, teams } = await import("../src/teams");
+    const picked = team(name.trim());
+    if (!picked) throw new Error(`ไม่พบทีม "${name.trim()}" ทีมที่มี: ${teams().map((t) => t.name).join(", ")}`);
+    const t = store.addTask(store.addProject(process.cwd()), { title, body: rest.join("\n").trim(), source: "cli", team: picked });
+    console.log(`เข้าคิวแล้ว ${t.id}: ${t.title} (${picked.name}, ${t.place === "folder" ? "โฟลเดอร์จริง" : "worktree แยก"})`);
     if (!(await alive())) console.log("server ยังไม่เปิด ใช้ /stili:web เพื่อให้เริ่มทำงาน");
   } else if (cmd === "status") {
+    const { teams } = await import("../src/teams");
     console.log((await alive()) ? "server: เปิดอยู่" : "server: ปิดอยู่");
+    console.log(`ทีม: ${teams().map((t) => t.name).join(", ")}`);
     for (const p of store.projects()) {
       console.log(`\n${p.name} (${p.path})`);
       for (const t of store.tasks(p).slice(-15))
-        console.log(`  ${t.status.padEnd(9)} ${t.title}${t.prUrl ? ` ${t.prUrl}` : t.reason ? ` — ${t.reason}` : ""}`);
+        console.log(`  ${t.status.padEnd(9)} [${t.team.name}] ${t.title}${t.prUrl ? ` ${t.prUrl}` : t.reason ? ` — ${t.reason}` : t.ws?.branch ? ` (${t.ws.branch})` : ""}`);
     }
   } else if (cmd === "stop") {
     const info = await alive();
@@ -59,7 +89,7 @@ async function main([cmd, ...args]: string[]) {
     unlinkSync(serverFile());
     console.log("ปิด server แล้ว");
   } else {
-    console.log("ใช้: stili open|serve|bug|status|stop");
+    console.log("ใช้: stili open|serve|run|status|stop");
   }
 }
 

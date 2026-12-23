@@ -1,17 +1,20 @@
 import { homedir } from "node:os";
-import type { Role } from "./policy";
 import { config } from "./store";
 
 export interface ToolRequest { tool: string; input: any }
 export type ToolReply = { behavior: "allow"; updatedInput: any } | { behavior: "deny"; message: string };
-export interface AgentEvent { role: Role; kind: "text" | "tool" | "output" | "user" | "state"; text: string }
+export interface AgentEvent { role: string; kind: "text" | "tool" | "output" | "user" | "state"; text: string }
 export interface AgentOptions {
-  role: Role; cwd: string; model: string; compact: number; system: string;
+  role: string; cwd: string; model: string; compact: number; system: string;
+  resume?: string;
+  onSession?: (id: string) => void;
   onEvent: (e: AgentEvent) => void;
   onTool: (r: ToolRequest) => Promise<ToolReply>;
 }
 export interface AgentLike {
   readonly busy: boolean;
+  /** ถูกหยุดกลางรอบและรอข้อความถัดไป */
+  readonly paused?: boolean;
   ask(text: string): Promise<string>;
   say(text: string): void;
   interrupt(): void;
@@ -26,6 +29,7 @@ export function childEnv(): Record<string, string> {
       ([k, v]) => v !== undefined && k !== "CLAUDECODE" && !k.startsWith("CLAUDE_CODE_") && k !== "CLAUDE_JOB_DIR",
     ),
   ) as Record<string, string>;
+  env.STILI_AGENT = "1"; // hook ของ plugin stili จะไม่ทำงานซ้อนกับ agent ของ stili เอง
   const dir = config().claudeConfigDir;
   if (dir) env.CLAUDE_CONFIG_DIR = dir.replace(/^~(?=\/|$)/, homedir());
   return env;
@@ -40,7 +44,9 @@ export class ClaudeAgent implements AgentLike {
   private settle: ReturnType<typeof setTimeout> | null = null;
   private seq = 0;
   private dead = false;
+  private session: string | undefined;
   busy = false;
+  paused = false;
 
   constructor(private o: AgentOptions, private bin = process.env.STILI_CLAUDE ?? "claude") {}
 
@@ -54,6 +60,8 @@ export class ClaudeAgent implements AgentLike {
       "--model", this.o.model, "--autocompact", String(this.o.compact),
       "--append-system-prompt", this.o.system,
     ];
+    const resume = this.session ?? this.o.resume;
+    if (resume) args.push("--resume", resume);
     this.proc = Bun.spawn([this.bin, ...args], { cwd: this.o.cwd, env: childEnv(), stdin: "pipe", stdout: "pipe", stderr: "pipe" });
     this.send({ type: "control_request", request_id: "init", request: { subtype: "initialize" } });
     this.read(this.proc);
@@ -91,12 +99,17 @@ export class ClaudeAgent implements AgentLike {
     }
     const code = await proc.exited;
     this.proc = null;
+    this.paused = false;
     this.setBusy(false);
     this.waiter?.reject(new Error(this.dead ? "ถูกหยุด" : `claude ปิดตัว (exit ${code}) ${(await stderr).slice(-500)}`));
     this.waiter = null;
   }
 
   private handle(m: any) {
+    if (typeof m.session_id === "string" && m.session_id !== this.session) {
+      this.session = m.session_id;
+      this.o.onSession?.(m.session_id);
+    }
     if (m.type === "control_request" && m.request?.subtype === "can_use_tool") {
       const { tool_name, input } = m.request;
       this.o.onTool({ tool: tool_name, input }).then((response) =>
@@ -123,6 +136,7 @@ export class ClaudeAgent implements AgentLike {
   private finish(m: any) {
     if (this.interrupted) { // ผู้ใช้สั่งหยุดรอบนี้ รอข้อความถัดไปแทนการส่งผลให้ loop
       this.interrupted = false;
+      this.paused = !!this.waiter;
       this.setBusy(false);
       return;
     }
@@ -142,6 +156,7 @@ export class ClaudeAgent implements AgentLike {
   }
 
   private user(text: string) {
+    this.paused = false;
     this.start();
     this.setBusy(true);
     this.send({ type: "user", message: { role: "user", content: text } });

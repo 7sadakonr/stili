@@ -8,48 +8,89 @@
 </head>
 <body>
 <header>
-  <button id="back" class="link" hidden>← บอร์ด</button>
   <b>stili</b>
-  <select id="project" aria-label="โปรเจกต์"></select>
-  <span id="status" class="m" role="status"></span>
+  <nav>
+    <button id="tabTasks" class="tab">ทีม</button>
+    <button id="tabTerm" class="tab">Terminal</button>
+  </nav>
   <span class="sp"></span>
+  <button id="manage">จัดการทีม</button>
   <button id="addProject">+ โปรเจกต์</button>
-  <button id="loop"></button>
-  <button id="addBug" class="pri">+ แจ้ง bug</button>
+  <button id="addTask" class="pri">+ สั่งงาน</button>
 </header>
 <div id="error" role="alert" hidden></div>
 
-<main id="board"></main>
-
-<main id="room" hidden>
-  <section><h2>คิวงาน</h2><div id="queue"></div></section>
+<main id="tasks">
+  <section>
+    <select id="project" aria-label="โปรเจกต์"></select>
+    <div id="queue"></div>
+  </section>
   <section>
     <div id="head"></div>
-    <div id="agents"></div>
-    <form id="say">
-      <select id="to" aria-label="ส่งถึง"><option value="orchestrator">Orchestrator</option><option value="worker">Worker</option><option value="advisor">Advisor</option></select>
-      <input id="msg" placeholder="ส่งข้อความแทรก" aria-label="ข้อความ" required>
+    <div id="members"></div>
+    <form id="say" hidden>
+      <select id="to" aria-label="ส่งถึง"></select>
+      <input id="msg" aria-label="ข้อความ" required autocomplete="off">
       <button class="pri">ส่ง</button>
     </form>
   </section>
-  <section><div id="questions"></div><h2>สรุปโดย Summarizer</h2><div id="summary"></div></section>
+  <section>
+    <div id="questions"></div>
+    <h2>สรุป</h2>
+    <div id="summary"></div>
+  </section>
 </main>
 
-<dialog id="bugDialog">
+<main id="terminals" hidden>
+  <p class="m">session ของ Claude Code ที่เปิดอยู่ในเครื่องนี้ ข้อความที่ฝากจะส่งตอน agent ทำงานขั้นถัดไป ปลุก session ที่ว่างอยู่ไม่ได้</p>
+  <div id="sessions"></div>
+</main>
+
+<dialog id="taskDialog">
   <form method="dialog">
-    <h2>แจ้ง bug</h2>
-    <label>โปรเจกต์<select id="bugProject" required></select></label>
-    <label>หัวข้อ<input id="bugTitle" required></label>
-    <label>รายละเอียด / วิธีทำซ้ำ<textarea id="bugBody" rows="7"></textarea></label>
-    <menu><button value="cancel" formnovalidate>ยกเลิก</button><button value="ok" class="pri">เข้าคิว</button></menu>
+    <h2>สั่งงาน</h2>
+    <label>ทีมหรือ agent<select id="taskTeam" required></select></label>
+    <label>โปรเจกต์<select id="taskProject" required></select></label>
+    <label>งาน<input id="taskTitle" required></label>
+    <label>รายละเอียด<textarea id="taskBody" rows="6"></textarea></label>
+    <fieldset>
+      <legend>ทำที่</legend>
+      <label class="inline"><input type="radio" name="place" value="worktree" id="placeTree" checked> worktree แยก</label>
+      <label class="inline"><input type="radio" name="place" value="folder" id="placeFolder"> โฟลเดอร์จริง</label>
+    </fieldset>
+    <menu><button value="cancel" formnovalidate>ยกเลิก</button><button value="ok" class="pri">สั่งงาน</button></menu>
   </form>
 </dialog>
+
 <dialog id="projectDialog">
   <form method="dialog">
     <h2>เพิ่มโปรเจกต์</h2>
-    <label>path ของ git repo ในเครื่องนี้<input id="path" required placeholder="/Users/you/code/app"></label>
+    <label>path ของโฟลเดอร์ในเครื่องนี้<input id="path" required placeholder="/Users/you/code/app"></label>
     <menu><button value="cancel" formnovalidate>ยกเลิก</button><button value="ok" class="pri">เพิ่ม</button></menu>
   </form>
+</dialog>
+
+<dialog id="teamDialog">
+  <form id="teamForm">
+    <h2>จัดการทีม</h2>
+    <label>ทีม<select id="teamPick"></select></label>
+    <div class="cols">
+      <label>ชื่อทีม<input id="teamName" required></label>
+      <label>เมื่อจบ<select id="teamFinish"><option value="branch">เก็บไว้ใน branch</option><option value="pr">เปิด PR</option></select></label>
+      <label>จำนวนรอบสูงสุด<input id="teamRounds" type="number" min="1" max="10"></label>
+      <label>เวลาสูงสุด (นาที)<input id="teamMinutes" type="number" min="1" max="240"></label>
+    </div>
+    <div id="teamMembers"></div>
+    <button type="button" id="addMember">+ สมาชิก</button>
+    <p id="teamError" class="bad" role="alert"></p>
+    <menu>
+      <button type="button" id="teamDelete">ลบทีม</button>
+      <span class="sp"></span>
+      <button type="button" id="teamClose">ปิด</button>
+      <button class="pri">บันทึก</button>
+    </menu>
+  </form>
+  <datalist id="models"><option value="opus"></option><option value="sonnet"></option><option value="haiku"></option></datalist>
 </dialog>
 <script src="/app.js"></script>
 </body>

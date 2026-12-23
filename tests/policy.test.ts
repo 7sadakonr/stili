@@ -21,14 +21,24 @@ test("risky or unparseable commands ask", () => {
 test("file tools are limited to the worktree and role", () => {
   const root = mkdtempSync(join(tmpdir(), "stili-pol-"));
   symlinkSync("/etc", join(root, "out"));
-  const w = { root, role: "worker" as const };
+  const w = { root, canEdit: true, place: "worktree" as const };
   expect(decide("Edit", { file_path: join(root, "a.ts") }, w)).toBe("allow");
   expect(decide("Write", { file_path: join(root, "new/dir/a.ts") }, w)).toBe("allow");
   expect(decide("Edit", { file_path: join(root, "out/hosts") }, w)).toBe("ask");
   expect(decide("Edit", { file_path: join(root, ".git/config") }, w)).toBe("ask");
   expect(decide("Write", { file_path: join(root, ".claude/settings.json") }, w)).toBe("ask");
   expect(decide("Read", { file_path: "/etc/hosts" }, w)).toBe("ask");
-  expect(decide("Edit", { file_path: join(root, "a.ts") }, { root, role: "advisor" })).toBe("deny");
+  expect(decide("Edit", { file_path: join(root, "a.ts") }, { ...w, canEdit: false })).toBe("deny");
   expect(decide("AskUserQuestion", {}, w)).toBe("ask");
   expect(decide("WebFetch", {}, w)).toBe("ask");
+  expect(decide("Edit", { file_path: join(root, ".stili/tasks.json") }, w)).toBe("ask");
+  // worktree เองอยู่ใต้ .stili ต้องยังแก้ได้
+  const nested = join(root, ".stili/worktrees/x");
+  expect(decide("Write", { file_path: join(nested, "a.ts") }, { ...w, root: nested })).toBe("allow");
+});
+
+test("in the real folder, commits need approval", () => {
+  expect(safeCommand("git add -A", "folder")).toBe(false);
+  expect(safeCommand("git commit -m x", "folder")).toBe(false);
+  expect(safeCommand("git status && git diff", "folder")).toBe(true);
 });

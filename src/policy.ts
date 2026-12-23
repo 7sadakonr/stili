@@ -1,10 +1,10 @@
 import { existsSync, realpathSync } from "node:fs";
-import { dirname, resolve, sep, basename, join } from "node:path";
+import { dirname, resolve, sep, basename, join, relative } from "node:path";
+import type { Place } from "./store";
 
-export type Role = "orchestrator" | "worker" | "advisor";
 export type Decision = "allow" | "ask" | "deny";
 
-// ตาม symlink ของส่วนที่มีอยู่จริง กันการชี้ออกนอก worktree
+// ตาม symlink ของส่วนที่มีอยู่จริง กันการชี้ออกนอกโฟลเดอร์งาน
 function real(path: string): string {
   if (existsSync(path)) return realpathSync(path);
   const parent = dirname(path);
@@ -26,27 +26,31 @@ const SAFE: RegExp[] = [
   /^(pytest|python3? -m pytest|go test|cargo test|node --test|tsc --noEmit|npx tsc --noEmit)( |$)/,
 ];
 
-export function safeCommand(command: string): boolean {
+export function safeCommand(command: string, place: Place = "worktree"): boolean {
   const cmd = command.replace(/ 2>&1/g, "");
   if (/[`<>\n\r\\]|\$[({A-Za-z_]/.test(cmd)) return false;
   if (/(^|[^&])&([^&]|$)/.test(cmd)) return false;
   return cmd.split(/&&|\|\||;|\|/).every((part) => {
     const s = part.trim().replace(/["']/g, "");
-    if (/(^|[ =:{,]|(^| )-[A-Za-z])(\/|~)|\.\.|\.[?*[{]/.test(s)) return false; // path นอก worktree
+    if (/(^|[ =:{,]|(^| )-[A-Za-z])(\/|~)|\.\.|\.[?*[{]/.test(s)) return false; // path นอกโฟลเดอร์งาน
+    // ในโฟลเดอร์จริง index และประวัติเป็นของผู้ใช้
+    if (place === "folder" && /^git (add|commit)( |$)/.test(s)) return false;
     return SAFE.some((re) => re.test(s));
   });
 }
 
-export function decide(tool: string, input: any, ctx: { root: string; role: Role }): Decision {
+export function decide(tool: string, input: any, ctx: { root: string; canEdit: boolean; place: Place }): Decision {
   if (tool === "AskUserQuestion") return "ask";
-  if (tool === "Bash") return safeCommand(String(input?.command ?? "")) ? "allow" : "ask";
+  if (tool === "Bash") return safeCommand(String(input?.command ?? ""), ctx.place) ? "allow" : "ask";
   const path: unknown = input?.file_path ?? input?.notebook_path ?? input?.path;
   if (tool === "Read" || tool === "Grep" || tool === "Glob")
     return path === undefined || inside(ctx.root, String(path)) ? "allow" : "ask";
   if (tool === "Edit" || tool === "Write" || tool === "NotebookEdit") {
-    if (ctx.role !== "worker") return "deny";
+    if (!ctx.canEdit) return "deny";
     if (typeof path !== "string" || !inside(ctx.root, path)) return "ask";
-    return /(^|\/)(\.git|\.claude)(\/|$)/.test(path) ? "ask" : "allow";
+    // เทียบจาก root ของงาน เพราะ worktree เองอยู่ใต้ .stili
+    const rel = relative(real(resolve(ctx.root)), real(resolve(ctx.root, path)));
+    return /(^|\/)(\.git|\.claude|\.stili)(\/|$)/.test(rel) ? "ask" : "allow";
   }
   return "ask";
 }
