@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { existsSync, openSync, mkdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
+import { fromEnv } from "../src/arctri";
 import * as store from "../src/store";
 import * as tty from "../src/tty";
 
@@ -61,6 +62,7 @@ async function hook() {
       tool_input: i.hook_event_name === "PreToolUse" ? before(i.tool_input) : i.tool_input,
       orchestrates: true,
       worker: process.env.STILI_WORKER === "1",
+      arctri: fromEnv(process.env),
       // บล็อกสรุปผลอยู่ท้ายคำตอบ จึงเก็บจากท้าย
       last_assistant_message: i.last_assistant_message?.slice(-6000),
       agent_type: i.agent_type,
@@ -90,7 +92,7 @@ async function wake() {
       const res = await fetch(`http://127.0.0.1:${info.port}/api/wake`, {
         method: "POST",
         headers: { authorization: `Bearer ${info.token}`, "content-type": "application/json" },
-        body: JSON.stringify({ orchestrates: true, worker: process.env.STILI_WORKER === "1", hook_event_name: i.hook_event_name, session_id: i.session_id, cwd: i.cwd, config_dir: process.env.CLAUDE_CONFIG_DIR ?? "" }),
+        body: JSON.stringify({ orchestrates: true, worker: process.env.STILI_WORKER === "1", arctri: fromEnv(process.env), hook_event_name: i.hook_event_name, session_id: i.session_id, cwd: i.cwd, config_dir: process.env.CLAUDE_CONFIG_DIR ?? "" }),
         signal: AbortSignal.timeout(280_000),
       });
       if (res.ok) {
@@ -121,6 +123,7 @@ async function work(extra: string[]) {
   const arctri = [
     ...(env.ARCTRI_CLAUDE_SETTINGS && existsSync(env.ARCTRI_CLAUDE_SETTINGS) ? ["--settings", env.ARCTRI_CLAUDE_SETTINGS] : []),
     ...(env.ARCTRI_CLAUDE_SETTINGS && env.ARCTRI_MCP_CONFIG ? [`--mcp-config=${env.ARCTRI_MCP_CONFIG}`] : []),
+    ...(env.ARCTRI_CLAUDE_SETTINGS && env.ARCTRI_PLUGIN_DIR && existsSync(env.ARCTRI_PLUGIN_DIR) ? [`--plugin-dir=${env.ARCTRI_PLUGIN_DIR}`] : []),
   ];
   console.log(`stili: คนงานของ ${p.name} การ์ดในคิวจะเข้ามาที่แท็บนี้ (ออกด้วย /exit)`);
   const child = Bun.spawn([process.env.STILI_CLAUDE ?? "claude", "--permission-mode", "acceptEdits", ...arctri, ...extra], { env, stdio: ["inherit", "inherit", "inherit"] });

@@ -11,11 +11,15 @@ export const sh = (cwd: string, ...cmd: string[]) => {
 };
 
 /** repo ชั่วคราวพร้อม bare remote และ STILI_HOME แยก */
+// STILI_HOME ใช้ร่วมทั้งโปรเซส เทสต์ที่ timeout แล้วยังรันต่อจะไปเจอ home ของเทสต์ถัดไป
+// ไฟล์ที่ใช้ sandbox จึงต้องตั้ง setDefaultTimeout(30_000)
 export function sandbox() {
   const root = mkdtempSync(join(tmpdir(), "stili-"));
   process.env.STILI_HOME = join(root, "home");
   // เทสต์ต้องไม่เรียก claude จริง
   process.env.STILI_CLAUDE ??= "false";
+  // รันเทสต์ในแท็บ Arctri ได้โดยไม่ไปแตะ Arctri จริง
+  for (const k of Object.keys(process.env)) if (k.startsWith("ARCTRI_")) delete process.env[k];
   const repo = join(root, "repo"), remote = join(root, "remote.git");
   sh(root, "git", "init", "-q", "--bare", remote);
   sh(root, "git", "init", "-q", "-b", "main", repo);

@@ -1,10 +1,12 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { join } from "node:path";
 import type { AgentOptions } from "../src/agent";
 import { createServer } from "../src/server";
 import { Terminals } from "../src/sessions";
 import * as store from "../src/store";
 import { sandbox } from "./fixtures";
+
+setDefaultTimeout(30_000);
 
 const until = async (f: () => Promise<boolean> | boolean) => { for (let i = 0; i < 300 && !(await f()); i++) await Bun.sleep(20); expect(await f()).toBeTruthy(); };
 const block = (v: object) => `\`\`\`json\n${JSON.stringify(v)}\n\`\`\``;
@@ -172,10 +174,10 @@ test("stili work opens a real claude marked as a worker, with Arctri's settings"
   try {
     const p = Bun.spawn([process.execPath, join(import.meta.dir, "..", "bin", "stili.ts"), "work", "--model", "sonnet"], {
       cwd: repo, stdout: "pipe", stderr: "pipe",
-      env: { ...process.env, STILI_CLAUDE: fake, CLAUDE_CONFIG_DIR: "/other", ARCTRI_CLAUDE_SETTINGS: settings, ARCTRI_MCP_CONFIG: "/m.json" },
+      env: { ...process.env, STILI_CLAUDE: fake, CLAUDE_CONFIG_DIR: "/other", ARCTRI_CLAUDE_SETTINGS: settings, ARCTRI_MCP_CONFIG: "/m.json", ARCTRI_PLUGIN_DIR: root },
     });
     expect(await p.exited).toBe(0);
-    expect((await Bun.file(seen).text()).trim()).toBe(`worker=1 config=none --permission-mode acceptEdits --settings ${settings} --mcp-config=/m.json --model sonnet`);
+    expect((await Bun.file(seen).text()).trim()).toBe(`worker=1 config=none --permission-mode acceptEdits --settings ${settings} --mcp-config=/m.json --plugin-dir=${root} --model sonnet`);
   } finally {
     s.stop();
   }

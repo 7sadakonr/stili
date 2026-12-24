@@ -58,20 +58,38 @@
     </form>
   </div>
   <aside id="panel" aria-label="รายละเอียดงาน" hidden>
-    <div class="row"><span class="sp"></span><button id="closePanel">ปิดแผง</button></div>
+    <div id="panelTop">
+      <div id="head"></div>
+      <button type="button" id="closePanel" aria-label="ปิดแผง" title="ปิดแผง (Esc)">×</button>
+    </div>
     <div id="questions"></div>
-    <div id="head"></div>
-    <div id="steps"></div>
-    <div id="members"></div>
-    <p id="hint" class="warn" role="status" hidden></p>
-    <div id="mchips" class="chips"></div>
-    <form id="say" hidden>
-      <select id="to" aria-label="ส่งถึง"></select>
-      <input id="msg" aria-label="ข้อความ" required autocomplete="off">
-      <button type="button" id="mattach">แนบ</button>
-      <button class="pri">ส่ง</button>
-    </form>
-    <div id="summary"></div>
+    <div id="ptabs">
+      <button type="button" id="ptSummary" class="tab">สรุป</button>
+      <button type="button" id="ptSteps" class="tab">งานย่อย</button>
+      <button type="button" id="ptLog" class="tab">คำสั่ง</button>
+    </div>
+    <section id="paneSummary" aria-label="สรุป">
+      <div id="actions"></div>
+      <div id="summary"></div>
+      <div id="info"></div>
+    </section>
+    <section id="paneSteps" aria-label="งานย่อย" hidden>
+      <div id="steps"></div>
+    </section>
+    <section id="paneLog" aria-label="คำสั่ง" hidden>
+      <div id="members"></div>
+      <div id="permits"></div>
+    </section>
+    <div id="panelFoot">
+      <p id="hint" class="warn" role="status" hidden></p>
+      <div id="mchips" class="chips"></div>
+      <form id="say" hidden>
+        <select id="to" aria-label="ส่งถึง"></select>
+        <input id="msg" aria-label="ข้อความ" required autocomplete="off">
+        <button type="button" id="mattach">แนบ</button>
+        <button class="pri">ส่ง</button>
+      </form>
+    </div>
   </aside>
 </main>
 

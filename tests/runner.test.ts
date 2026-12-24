@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { RateLimited, type AgentLike, type AgentOptions } from "../src/agent";
@@ -8,6 +8,8 @@ import * as store from "../src/store";
 import * as teams from "../src/teams";
 import { parseVerdict } from "../src/verdict";
 import { sandbox, sh } from "./fixtures";
+
+setDefaultTimeout(30_000);
 
 const block = (v: object) => "ผลตรวจ\n```json\n" + JSON.stringify(v) + "\n```";
 const dispatch = (...tasks: [string, string][]) => block({ action: "dispatch", tasks: tasks.map(([to, instructions]) => ({ to, instructions })) });

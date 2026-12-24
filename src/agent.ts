@@ -30,7 +30,9 @@ export interface AgentLike {
 export function childEnv(): Record<string, string> {
   const env = Object.fromEntries(
     Object.entries(process.env).filter(
-      ([k, v]) => v !== undefined && k !== "CLAUDECODE" && !k.startsWith("CLAUDE_CODE_") && k !== "CLAUDE_JOB_DIR",
+      ([k, v]) => v !== undefined && k !== "CLAUDECODE" && !k.startsWith("CLAUDE_CODE_") && k !== "CLAUDE_JOB_DIR"
+        // agent เบื้องหลังต้องไม่สวมรอยเป็นแท็บ Arctri ที่เปิด server
+        && !k.startsWith("ARCTRI_"),
     ),
   ) as Record<string, string>;
   env.STILI_AGENT = "1"; // hook ของ plugin stili จะไม่ทำงานซ้อนกับ agent ของ stili เอง
