@@ -202,6 +202,8 @@ function card(t) {
     : t.awaiting === "plan" ? "แผนพร้อม รอคุณกดทำ"
     : blockers.length ? `รอ ${blockers.map((b) => b.key).join(", ")}`
     : t.hold && t.status === "backlog" ? "พักไว้ AI ไม่หยิบ"
+    : t.status === "queued" && S.settings.run === "tabs" && !t.background && t.auto && !t.session
+      ? (S.terminals.sessions.some((s) => s.worker && s.projectId === t.projectId) ? "รอคนงานว่าง" : "รอแท็บคนงาน — พิมพ์ stili work")
     : t.session && t.status === "queued" ? "รอ claude ใน terminal ว่างและเชื่อมแล้ว"
     : t.status === "queued" && t.waitUntil ? mark(t)
     : ["escalated", "stopped"].includes(t.status) ? t.reason?.split("\n")[0]
@@ -313,7 +315,7 @@ function renderTerms() {
     const linked = s.linked || s.hooked;
     const status = !linked ? "ยังไม่เชื่อม" : s.status === "waiting" ? "รอคุณตอบ" : task ? `กำลังทำ ${task.key}` : s.working ? "กำลังทำ" : "ว่าง";
     const el = h("div", { className: `term${linked ? "" : " off"}` },
-      h("button", { type: "button", onclick: () => open(task?.id ?? `s:${s.sessionId}`) }, `${s.working || task ? "●" : "○"} ${sessionName(s)} · ${status}`),
+      h("button", { type: "button", onclick: () => open(task?.id ?? `s:${s.sessionId}`) }, `${s.working || task ? "●" : "○"} ${s.worker ? "คนงาน " : ""}${sessionName(s)} · ${status}`),
       task || s.working ? stopButton("⏹ หยุด", () => post("/api/term/stop", { sessionId: s.sessionId })) : null);
     el.ondragover = (e) => { if (dragging && linked) { e.preventDefault(); el.classList.add("over"); } };
     el.ondragleave = () => el.classList.remove("over");

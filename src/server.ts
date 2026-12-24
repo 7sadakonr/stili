@@ -228,10 +228,15 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       if (now?.status !== "queued" || now.session !== sid) return;
       now.ws = ws;
       // session ที่ยังไม่ reload plugin ใช้คำสั่งงานแบบเดิม
-      now.orchestrated = terminals.orchestrates(sid);
+      now.orchestrated = terminals.orchestrates(sid) && now.mode !== "goal";
       terminals.reset(sid);
-      if (terminals.push(sid, now.followup ? cli.again(p, now, now.followup.text) : cli.brief(p, now))) {
-        store.updateTask(t.id, { orchestrated: now.orchestrated, status: "running", ws, round: 0, reason: undefined, followup: undefined, startNow: false, manual: false, awaiting: undefined, ...(now.followup ? {} : { steps: undefined }) });
+      // ตัวใหม่ที่รับงานต่อต้องได้คำสั่งเต็ม ตัวเดิมได้แค่ข้อความต่อ
+      const same = now.adopted || now.seenBy === sid;
+      const followup = now.followup?.text === CONTINUE ? "" : now.followup?.text ?? "";
+      const started = !!t.ws || !!now.summary;
+      const message = now.followup && same ? cli.again(p, now, now.followup.text) : !same && started ? cli.resume(p, now, followup) : cli.brief(p, now);
+      if (terminals.push(sid, message)) {
+        store.updateTask(t.id, { orchestrated: now.orchestrated, seenBy: sid, status: "running", ws, round: 0, reason: undefined, followup: undefined, startNow: false, manual: false, awaiting: undefined, ...(now.followup && same ? {} : { steps: undefined }) });
         changed();
       }
     } catch (e) {
@@ -242,13 +247,20 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     }
   }
 
-  /** งานใหม่ของทีม AI ไปให้ claude ใน terminal ที่ว่างก่อน ไม่มีค่อยใช้ทีมเบื้องหลัง */
+  const tabs = () => store.config().run === "tabs";
+  /** งานที่ต้องรอแท็บคนงาน ไม่เปิดเป็น agent เบื้องหลังเอง */
+  const forTabs = (t: store.Task) => tabs() && !!t.auto && !t.background;
+
+  /** งานของทีม AI ไปให้ claude ใน terminal ที่ว่าง แบบ tabs ไปเฉพาะแท็บคนงาน แบบอื่นรับเฉพาะงานใหม่ */
   function route(t: store.Task): string | undefined {
-    if (!t.auto || t.background || t.mode !== "do" && t.mode !== undefined || t.interview || t.place !== "worktree") return;
-    if (t.followup || Object.keys(t.sessions).length || t.steps?.length) return;
+    if (!t.auto || t.background) return;
+    if (!tabs() && (t.mode !== "do" && t.mode !== undefined || t.interview || t.place !== "worktree" || t.followup || Object.keys(t.sessions).length || t.steps?.length)) return;
     const p = store.project(t.projectId)!;
-    return terminals.view().find((s) => s.kind === "interactive" && s.cwd && (store.repoRoot(s.cwd) ?? s.cwd) === p.path && s.accepts && terminals.ready(s.sessionId)
-      && !delivering.has(s.sessionId) && !cliTasks(s.sessionId, "running").length)?.sessionId;
+    // โฟลเดอร์จริงแก้ได้ทีละงาน
+    if (t.place === "folder" && store.tasks(p).some((o) => o.status === "running" && o.place === "folder" && !o.adopted)) return;
+    return terminals.view().filter((s) => s.kind === "interactive" && s.cwd && (store.repoRoot(s.cwd) ?? s.cwd) === p.path && s.accepts && terminals.ready(s.sessionId)
+      && (!tabs() || s.worker) && !delivering.has(s.sessionId) && !cliTasks(s.sessionId, "running").length)
+      .sort((a, b) => Number(b.worker) - Number(a.worker))[0]?.sessionId;
   }
 
   const keyed = (p: store.Project) => store.tasks(p).map((t) => ({ ...t, key: store.taskKey(p, t) }));
@@ -329,6 +341,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
         deliver(store.updateTask(task.id, { session: sid, routed: true }));
         continue;
       }
+      if (forTabs(task)) continue;
       if (live.size >= max && !task.startNow) continue;
       // โฟลเดอร์จริงแก้ได้ทีละงาน
       if (task.place === "folder" && [...live.values()].some((l) => l.run.task.projectId === task.projectId && l.run.task.place === "folder")) continue;
@@ -450,7 +463,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       const mine = sessions.filter((s) => (p.git === false ? s.cwd === p.path || s.cwd.startsWith(`${p.path}/`) : store.repoRoot(s.cwd) === p.path));
       return { ...p, keepUp: p.keepUp !== false, autoPick: p.autoPick !== false, sessions: mine.length, busy: mine.some((s) => s.status === "busy") };
     }),
-    settings: { teamSize: store.teamSize(), permissionModel: store.config().permissionModel },
+    settings: { teamSize: store.teamSize(), permissionModel: store.config().permissionModel, run: store.config().run },
     teams: teams.teams(),
     roles: teams.ROLES,
     tasks: projects.flatMap((p) => keyed(p)).map((t) => ({ ...t, pr: t.status === "pr" ? prs.get(t.id) : undefined })).sort(queueOrder),
@@ -522,6 +535,8 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
         return json({ needsText: true, merged });
       }
     }
+    // อนุมัติแผนของ claude ใน terminal: ให้ตัวเดิมทำต่อ งานย่อยบนการ์ดคงไว้
+    const approved = starting && !!task.session && task.mode === "do" && !!task.steps?.length && task.status === "escalated";
     if (!same) {
       if (to !== "running") await halt(task);
       task = store.findTask(task.id)!;
@@ -535,6 +550,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       // ลากแผนที่ทำไว้แล้วมาเริ่ม ถือว่าอนุมัติแผน
       if (starting) Object.assign(patch, resumption(task), { startNow: to === "running", manual: false }, task.mode === "plan" && task.steps?.length ? { mode: "do" } : {});
       else patch.manual = true;
+      if (approved) patch.followup = { member: "cli", text: "แผนได้รับอนุมัติแล้ว สร้าง worker ตามแผนได้เลย" };
       if (to === "backlog") Object.assign(patch, { hold: true, backlogAt: Date.now() }, task.routed ? unassigned(task) : {});
       if (to === "stopped") patch.reason = "ผู้ใช้ย้ายมารอ";
       if (to === "done") patch.reason = "ย้ายมารีวิวเอง";
@@ -563,7 +579,8 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       if (typeof body.config_dir === "string") store.rememberConfigDir(body.config_dir);
       const sid = String(body.session_id ?? "");
       if (!sid) return json({ message: null, done: true });
-      return json(await terminals.wake(sid, String(body.cwd ?? ""), signal, opts.wakeHoldMs ?? 240_000, body.hook_event_name));
+      return json(await terminals.wake(sid, String(body.cwd ?? ""), signal, opts.wakeHoldMs ?? 240_000, body.hook_event_name,
+        { orchestrates: body.orchestrates, worker: body.worker }));
     }
     if (path === "/api/term/message") {
       const text = String(body.text ?? "").trim();
@@ -607,7 +624,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       }
       const t = store.addTask(p, {
         title, body: text, source: root ? "cli" : "web", team, interview: !!body.interview,
-        auto, session, background: !!body.background || !!model, priority: body.priority, backlog: !!body.backlog, blockedBy: blockers(p, "", body.blockedBy),
+        auto, session, background: !!body.background || (!!model && !tabs()), priority: body.priority, backlog: !!body.backlog, blockedBy: blockers(p, "", body.blockedBy),
         place: body.place === "folder" ? "folder" : body.place === "worktree" ? "worktree" : undefined,
         // โหมดวางแผนและแตกการ์ดใช้กับทีมที่ AI จัดเท่านั้น
         mode: auto && ["plan", "goal"].includes(body.mode) ? body.mode : "do",
