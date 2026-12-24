@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { AgentOptions } from "../src/agent";
 import { createServer } from "../src/server";
 import * as store from "../src/store";
-import { sandbox } from "./fixtures";
+import { sandbox, sh } from "./fixtures";
 
 function start(opts: Partial<Parameters<typeof createServer>[0]> = {}) {
   const s = createServer({ port: 0, token: "secret", list: async () => [], ...opts });
@@ -180,7 +180,7 @@ test("the queue follows priority and blockers, and merged work unblocks the next
     expect(started).toEqual(["ต่ำ", "รอด่วน"]);
     const s = (await api("/api/state")).data;
     expect(s.tasks.find((t: any) => t.id === urgent.id)).toMatchObject({ status: "closed", key: "REP-2" });
-    expect(s.projects[0].open).toBe(false);
+    expect(s.projects[0].sessions).toBe(0);
   } finally {
     server.stop();
   }
@@ -194,4 +194,25 @@ test("tasks saved by the previous version still load with numbers", () => {
     { id: "a", projectId: p.id, title: "หนึ่ง", team: { members: [] }, createdAt: 1, status: "stopped" },
   ]);
   expect(store.tasks(p).map((t) => [t.id, t.num])).toEqual([["b", 2], ["a", 1]]);
+});
+
+test("claude sessions that are already open show up as projects, worktrees included", async () => {
+  const { repo, root } = sandbox();
+  sh(repo, "git", "worktree", "add", "-q", join(root, "side"), "-b", "side");
+  const server = createServer({
+    port: 0, token: "t",
+    list: async () => [repo, join(root, "side"), root].map((cwd, i) => ({ sessionId: `s${i}`, cwd, pid: i + 1, kind: "interactive", status: i ? "busy" : "idle" })),
+  });
+  try {
+    const stream = new AbortController();
+    const headers = { authorization: "Bearer t" };
+    await fetch(`http://127.0.0.1:${server.port}/api/stream`, { headers, signal: stream.signal });
+    await Bun.sleep(300);
+    const s = (await (await fetch(`http://127.0.0.1:${server.port}/api/state`, { headers })).json()) as any;
+    stream.abort();
+    // โฟลเดอร์ที่ไม่ใช่ git ไม่ถูกเพิ่ม และ worktree นับเป็น repo เดิม
+    expect(s.projects.map((p: any) => [p.name, p.sessions, p.busy])).toEqual([["repo", 2, true]]);
+  } finally {
+    server.stop();
+  }
 });

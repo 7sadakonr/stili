@@ -37,8 +37,12 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     if (s) { Object.assign(l.run.task, store.updateTask(l.run.task.id, { summary: s })); changed(); }
   }
 
-  const terminals = new Terminals({
-    changed,
+  const terminals: Terminals = new Terminals({
+    // claude ที่เปิดอยู่ก่อนติดตั้งไม่มี hook จึงเพิ่มโปรเจกต์จากรายการ session ด้วย
+    changed: () => {
+      for (const s of terminals.view()) try { if (s.cwd) store.addRepo(s.cwd); } catch {}
+      changed();
+    },
     list: opts.list,
     exclude: () => new Set(store.allTasks().flatMap((t) => Object.values(t.sessions ?? {}))),
   });
@@ -118,7 +122,10 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     const sessions = terminals.view();
     const projects = store.projects();
     return {
-    projects: projects.map((p) => ({ ...p, open: sessions.some((s) => s.cwd === p.path || s.cwd.startsWith(`${p.path}/`)) })),
+    projects: projects.map((p) => {
+      const mine = sessions.filter((s) => (p.git === false ? s.cwd === p.path || s.cwd.startsWith(`${p.path}/`) : store.repoRoot(s.cwd) === p.path));
+      return { ...p, sessions: mine.length, busy: mine.some((s) => s.status === "busy") };
+    }),
     teams: teams.teams(),
     roles: teams.ROLES,
     tasks: projects.flatMap((p) => store.tasks(p).map((t) => ({ ...t, key: store.taskKey(p, t) }))).sort(queueOrder),

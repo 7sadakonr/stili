@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, appendFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { Team } from "./teams";
 import type { Plan } from "./verdict";
 
@@ -122,6 +122,25 @@ export function addProject(path: string, opts: { gitOnly?: boolean } = {}): Proj
     if (!existsSync(exclude) || !readFileSync(exclude, "utf8").includes(".stili/")) appendFileSync(exclude, "\n.stili/\n");
   }
   return p;
+}
+
+const roots = new Map<string, string>();
+/** root ของ repo หลักที่โฟลเดอร์นี้อยู่ (worktree นับเป็น repo เดียวกัน) หรือ null ถ้าไม่ใช่ git */
+export function repoRoot(cwd: string): string | null {
+  const known = roots.get(cwd);
+  if (known) return known;
+  if (!existsSync(cwd)) return null;
+  const common = gitOut(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir");
+  if (!common) return null;
+  const root = common.endsWith("/.git") ? dirname(common) : gitOut(cwd, "rev-parse", "--show-toplevel");
+  if (!root) return null;
+  roots.set(cwd, realpathSync(root));
+  return roots.get(cwd)!;
+}
+/** เปิด claude ในโฟลเดอร์ไหน เพิ่ม repo ของมันเป็นโปรเจกต์ */
+export function addRepo(cwd: string) {
+  const root = repoRoot(cwd);
+  if (root && !projects().some((p) => p.path === root)) addProject(root, { gitOnly: true });
 }
 
 export const stiliDir = (p: Project) => join(p.path, ".stili");

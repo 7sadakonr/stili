@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { openSync, mkdirSync, unlinkSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import * as store from "../src/store";
 
 const serverFile = () => join(store.home(), "server.json");
@@ -29,14 +29,6 @@ async function ensureServer(extra: string[] = []): Promise<Info> {
   return info;
 }
 
-/** เปิด claude ในโฟลเดอร์ไหน เพิ่ม repo หลักของมันเป็นโปรเจกต์ (worktree ไม่นับเป็นโปรเจกต์ใหม่) */
-function addRepo(cwd: string) {
-  const r = Bun.spawnSync(["git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
-  const common = r.success ? r.stdout.toString().trim() : "";
-  if (!common) return;
-  store.addProject(common.endsWith("/.git") ? dirname(common) : cwd, { gitOnly: true });
-}
-
 /** hook ของ Claude Code: ส่งเหตุการณ์ให้ server ทุกความผิดพลาดต้องเงียบ terminal ต้องทำงานต่อได้ */
 async function hook() {
   // agent ของ stili เองและการรันแบบไม่โต้ตอบไม่ต้องเชื่อม
@@ -46,7 +38,7 @@ async function hook() {
   const starting = i.hook_event_name === "SessionStart" && store.config().autoStart;
   if (starting) {
     store.rememberConfigDir(process.env.CLAUDE_CONFIG_DIR ?? "");
-    try { if (i.cwd) addRepo(i.cwd); } catch {}
+    try { if (i.cwd) store.addRepo(i.cwd); } catch {}
     info = await ensureServer();
   }
   if (!info) return;

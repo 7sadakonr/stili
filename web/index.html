@@ -7,15 +7,22 @@
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<header>
+<nav id="side">
   <b>stili</b>
-  <select id="project" aria-label="โปรเจกต์"></select>
-  <nav>
+  <div class="tabs">
     <button id="tabTasks" class="tab">บอร์ด</button>
     <button id="tabTerm" class="tab">Terminal</button>
-  </nav>
+  </div>
+  <div id="projects"></div>
+  <button id="addProject">+ เพิ่มโฟลเดอร์</button>
+</nav>
+<div id="content">
+<header>
+  <div>
+    <h1 id="title"></h1>
+    <span id="path" class="m"></span>
+  </div>
   <span class="sp"></span>
-  <button id="addProject">+ โปรเจกต์</button>
   <button id="addTask" class="pri" title="กด C">+ งานใหม่</button>
 </header>
 <div id="error" role="alert" hidden></div>
@@ -42,10 +49,12 @@
   <div id="sessions"></div>
 </main>
 
+</div>
+
 <dialog id="taskDialog">
   <form method="dialog">
     <h2>งานใหม่</h2>
-    <label>โปรเจกต์<select id="taskProject" required></select></label>
+    <label id="taskProjectRow">โปรเจกต์<select id="taskProject" required></select></label>
     <label>ชื่องาน<input id="taskTitle" required autofocus></label>
     <label>รายละเอียด<textarea id="taskBody" rows="6" placeholder="ยิ่งบอกชัดว่าเสร็จแล้วต้องเป็นอย่างไร AI ยิ่งทำได้ตรง"></textarea></label>
     <div class="cols">
@@ -74,7 +83,7 @@
 <dialog id="projectDialog">
   <form method="dialog">
     <h2>เพิ่มโปรเจกต์</h2>
-    <label>path ของโฟลเดอร์ในเครื่องนี้<input id="path" required placeholder="/Users/you/code/app"></label>
+    <label>path ของโฟลเดอร์ในเครื่องนี้<input id="folder" required placeholder="/Users/you/code/app"></label>
     <menu><button value="cancel" formnovalidate>ยกเลิก</button><button value="ok" class="pri">เพิ่ม</button></menu>
   </form>
 </dialog>

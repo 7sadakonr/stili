@@ -17,6 +17,8 @@ const SESSION_TH = { busy: "กำลังทำ", idle: "ว่าง", waitin
 
 let S = { projects: [], teams: [], roles: [], tasks: [], running: {}, terminals: { sessions: [], questions: [] } };
 let view = "tasks";
+/** โปรเจกต์ใน sidebar ที่เลือกอยู่ "" คือทุกโปรเจกต์ null คือยังไม่เลือก */
+let project = localStorage.getItem("stili.project");
 let selected = null;
 let logs = [];
 
@@ -44,7 +46,7 @@ async function post(path, body) {
 const clock = (ms) => new Date(ms).toLocaleTimeString("th-TH", { hour: "2-digit", minute: "2-digit" });
 const mark = (t) => (t.status === "queued" && t.waitUntil ? `รอ limit ถึง ${clock(t.waitUntil)}` : TASK_MARK[t.status]);
 const projectName = (id) => S.projects.find((p) => p.id === id)?.name ?? "";
-const visible = () => S.tasks.filter((t) => !$("project").value || t.projectId === $("project").value);
+const visible = () => S.tasks.filter((t) => !project || t.projectId === project);
 const columnOf = (t) => t.status === "running" ? (S.running[t.id]?.questions.length ? "you" : "doing")
   : { backlog: "backlog", queued: "todo", escalated: "you", stopped: "you", done: "review", pr: "review", closed: "done" }[t.status];
 const waitingOn = (t) => (t.blockedBy ?? []).map((id) => S.tasks.find((x) => x.id === id)).filter((x) => x && x.status !== "closed");
@@ -138,7 +140,7 @@ function card(t) {
     ...(steps.length > 1 ? steps.map((s) => h("span", { className: `step ${s.status}` },
       `${STEP_MARK[s.status]} ${s.title}`, h("span", { className: "m" }, t.team.members.find((m) => m.id === s.id)?.model))) : []),
     note ? h("span", { className: `m ${["pr", "done", "queued"].includes(t.status) && !asks ? "" : "warn"}` }, note) : null,
-    !$("project").value ? h("span", { className: "m" }, projectName(t.projectId)) : null);
+    !project ? h("span", { className: "m" }, projectName(t.projectId)) : null);
   el.ondragstart = (e) => { dragging = t.id; e.dataTransfer.setData("text/plain", t.id); };
   el.ondragend = () => { dragging = null; schedule(); };
   el.dataset.id = t.id;
@@ -342,16 +344,49 @@ function renderTerminals() {
 
 /* ---------- โครงหน้า ---------- */
 
+function choose(id) {
+  project = id;
+  localStorage.setItem("stili.project", id);
+  if (selected && id && current()?.projectId !== id) open(null);
+  view = "tasks";
+  render();
+}
+
+function projectItem(p) {
+  const tasks = S.tasks.filter((t) => !p.id || t.projectId === p.id);
+  const asking = tasks.filter((t) => columnOf(t) === "you").length;
+  const open = tasks.filter((t) => t.status !== "closed").length;
+  const dot = p.id ? h("i", { className: `dot ${p.busy ? "busy" : p.sessions ? "on" : ""}` }) : null;
+  const el = h("button", { type: "button", className: "item", onclick: () => choose(p.id), title: p.path ? `${p.path}\nclaude เปิดอยู่ ${p.sessions} session` : "" },
+    dot, h("span", {}, p.name),
+    asking ? h("small", { className: "warn", ariaLabel: `รอคุณ ${asking} งาน` }, `! ${asking}`) : null,
+    h("small", { ariaLabel: `ยังไม่เสร็จ ${open} งาน` }, open ? String(open) : ""));
+  el.ariaCurrent = p.id === project ? "page" : null;
+  el.dataset.id = p.id;
+  return el;
+}
+
+let sideKey = "";
 function renderProjects() {
-  const saved = $("project").dataset.filled ? $("project").value : localStorage.getItem("stili.project");
-  // โปรเจกต์ที่มี claude เปิดอยู่ขึ้นก่อน
-  const sorted = [...S.projects].sort((a, b) => Number(b.open) - Number(a.open) || a.name.localeCompare(b.name));
-  const list = [...sorted.map((p) => [p.id, `${p.open ? "● " : ""}${p.name}`]), ["", "ทุกโปรเจกต์"]];
-  const key = JSON.stringify(list);
-  if ($("project").dataset.filled === key) return;
-  // ครั้งแรกเลือกตัวบนสุด ซึ่งคือโปรเจกต์ที่เปิดอยู่
-  options(list, saved ?? list[0][0])($("project"));
-  if (S.projects.length) $("project").dataset.filled = key;
+  const byName = [...S.projects].sort((a, b) => a.name.localeCompare(b.name));
+  const inCli = byName.filter((p) => p.sessions);
+  const rest = byName.filter((p) => !p.sessions);
+  // ครั้งแรก หรือโปรเจกต์ที่จำไว้หายไป: เลือกตัวที่เปิดอยู่
+  if (S.projects.length && (project === null || (project && !S.projects.some((p) => p.id === project))))
+    project = (inCli[0] ?? byName[0]).id;
+  const chosen = S.projects.find((p) => p.id === project);
+  $("title").textContent = view === "terminals" ? "Terminal" : chosen?.name ?? (S.projects.length ? "ทุกโปรเจกต์" : "stili");
+  $("path").textContent = view === "terminals" ? "" : chosen?.path ?? "";
+
+  const key = JSON.stringify([project, S.projects, S.tasks.map((t) => [t.projectId, columnOf(t)])]);
+  if (key === sideKey) return;
+  sideKey = key;
+  const focused = $("projects").contains(document.activeElement) ? document.activeElement.dataset.id : null;
+  const group = (name, list) => (list.length ? [h("h2", {}, name), ...list.map(projectItem)] : []);
+  $("projects").replaceChildren(...group("เปิดอยู่ใน CLI", inCli), ...group("อื่น ๆ", rest),
+    ...(S.projects.length > 1 ? [h("hr"), projectItem({ id: "", name: "ทุกโปรเจกต์" })] : []),
+    ...(S.projects.length ? [] : [h("p", { className: "m" }, "เปิด claude ใน git repo แล้วโปรเจกต์จะขึ้นที่นี่เอง")]));
+  if (focused !== null) $("projects").querySelector(`[data-id="${focused}"]`)?.focus();
 }
 
 function render() {
@@ -403,7 +438,6 @@ function show(next) {
 
 $("tabTasks").onclick = () => show("tasks");
 $("tabTerm").onclick = () => show("terminals");
-$("project").onchange = () => { localStorage.setItem("stili.project", $("project").value); render(); };
 $("closePanel").onclick = () => open(null);
 document.addEventListener("keydown", (e) => {
   const typing = e.target.closest("input,textarea,select,dialog");
@@ -429,7 +463,9 @@ $("taskProject").onchange = () => fillForProject($("taskProject").value);
 $("addTask").onclick = () => {
   if (!S.projects.length) return fail("เพิ่มโปรเจกต์ก่อน");
   options([["", "ให้ AI จัดทีมเอง"], ...S.teams.map((t) => [t.id, `${t.name} (${t.members.length})`])], "")($("taskTeam"));
-  options(S.projects.map((p) => [p.id, p.name]), $("project").value || $("taskProject").value)($("taskProject"));
+  options(S.projects.map((p) => [p.id, p.name]), project || $("taskProject").value)($("taskProject"));
+  // เลือกจาก sidebar แล้ว ไม่ต้องถามซ้ำ
+  $("taskProjectRow").hidden = !!project;
   fillForProject($("taskProject").value);
   $("taskDialog").returnValue = "";
   $("taskDialog").showModal();
@@ -448,12 +484,12 @@ $("taskDialog").onclose = async () => {
   $("taskPriority").value = "3";
   view = "tasks";
   // ให้เห็นการ์ดใหม่บนบอร์ดแม้กำลังกรองโปรเจกต์อื่น
-  if ($("project").value && $("project").value !== r.data.projectId) $("project").value = r.data.projectId;
+  if (project && project !== r.data.projectId) choose(r.data.projectId);
   render();
 };
 $("addProject").onclick = () => { $("projectDialog").returnValue = ""; $("projectDialog").showModal(); };
 $("projectDialog").onclose = async () => {
-  if ($("projectDialog").returnValue === "ok" && (await post("/api/projects", { path: $("path").value }))) $("path").value = "";
+  if ($("projectDialog").returnValue === "ok" && (await post("/api/projects", { path: $("folder").value }))) $("folder").value = "";
 };
 
 /* ---------- จัดการทีม ---------- */
