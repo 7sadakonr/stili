@@ -20,3 +20,5 @@ STILI_EOF
 ```
 
 Do not do the task yourself; the team does. Report the command output.
+
+Inside Arctri (`ARCTRI_SESSION` is set) with `run` set to `tabs`, AI-team tasks run in worker panes you can see in Arctri. Never use `arctri merge` or `arctri discard` on stili worktrees (`.stili/worktrees`); stili merges them itself.
