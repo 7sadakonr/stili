@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import * as arctri from "./arctri";
 import * as cli from "./cli";
 import * as context from "./context";
 import { Flow } from "./flow";
@@ -22,7 +23,7 @@ const FILES: Record<string, string> = { "/": "index.html", "/app.js": "app.js", 
 
 interface Live { run: Run; fresh: any[]; history: any[]; summarizing: boolean; finished: Promise<void> }
 
-export function createServer(opts: { port: number; token: string; deps?: Partial<Deps>; list?: ConstructorParameters<typeof Terminals>[0]["list"]; wakeHoldMs?: number; pickDelayMs?: number; sweepMs?: number }) {
+export function createServer(opts: { port: number; token: string; deps?: Partial<Deps>; list?: ConstructorParameters<typeof Terminals>[0]["list"]; wakeHoldMs?: number; pickDelayMs?: number; sweepMs?: number; graceMs?: number; openMs?: number; greetMs?: number }) {
   const live = new Map<string, Live>();
   const clients = new Set<ReadableStreamDefaultController>();
 
@@ -46,7 +47,12 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     if (s) { Object.assign(l.run.task, store.updateTask(l.run.task.id, { summary: s })); changed(); }
   }
 
+  /** แท็บ Arctri ที่ stili เปิดเอง id → เวลาที่เปิด */
+  const opened = new Map(store.openedTabs().map((x) => [x.id, x.at]));
+
   const terminals: Terminals = new Terminals({
+    spawned: (id) => opened.get(id),
+    greetMs: opts.greetMs,
     // claude ที่เปิดอยู่ก่อนติดตั้งไม่มี hook จึงเพิ่มโปรเจกต์จากรายการ session ด้วย
     changed: () => {
       for (const s of terminals.view()) try { if (s.cwd) store.addRepo(s.cwd); } catch {}
@@ -66,7 +72,12 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
         if (settling.has(t.id)) continue;
         if (!running.length && !/```json/.test(last)) continue;
         settling.add(t.id);
-        cli.settle({ deps: opts.deps ?? {}, changed, notify, say: (id, text) => terminals.say(id, text) }, t, last).finally(() => settling.delete(t.id));
+        const tab = terminals.arctri(sid);
+        // มีแท็บ Arctri ให้รายงานบนแท็บแทน เก็บข้อความไว้เผื่อรายงานไม่ได้
+        const held: string[] = [];
+        cli.settle({ deps: opts.deps ?? {}, changed, notify: tab ? (text) => held.push(text) : notify, say: (id, text) => terminals.say(id, text) }, t, last)
+          .finally(() => settling.delete(t.id))
+          .then(async () => { if (tab && !(await reportSettled(tab, t.id))) held.forEach(notify); });
       }
     },
     subagents: (sid, list) => {
@@ -137,6 +148,16 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     },
   });
   const settling = new Set<string>();
+  /** สถานะการ์ดหลังจบรอบ งานที่ยังทำต่อหรือกลับเข้าคิวไม่ต้องรายงาน คืน false เมื่อส่งไม่ได้ */
+  async function reportSettled(tab: arctri.Tab, taskId: string): Promise<boolean> {
+    const t = store.findTask(taskId);
+    const p = t && store.project(t.projectId);
+    if (!t || !p) return true;
+    const key = store.taskKey(p, t);
+    if (t.status === "escalated") return arctri.report(tab, "blocked", `${key} ${t.reason?.split("\n")[0] ?? t.title}`);
+    if (["done", "pr", "closed"].includes(t.status)) return arctri.report(tab, "done", `${key} ${t.title}`);
+    return true;
+  }
   const GONE = "terminal ถูกปิดก่อนจบรอบ";
 
   /** การ์ดของงานที่พิมพ์ใน terminal ที่ยังไม่ปิด คำสั่งต่อของ session เดิมต่อท้ายใบนี้ */
@@ -267,6 +288,8 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       if (terminals.push(sid, message)) {
         store.updateTask(t.id, { orchestrated: now.orchestrated, seenBy: sid, status: "running", ws, round: 0, reason: undefined, followup: undefined, startNow: false, manual: false, awaiting: undefined, wait: undefined, ...(text && same ? {} : { steps: undefined }) });
         changed();
+        const tab = terminals.arctri(sid);
+        if (tab && !now.adopted) void arctri.report(tab, "working", `${store.taskKey(p, now)} ${now.title} · ${ws.branch ?? "โฟลเดอร์จริง"}`);
       }
     } catch (e) {
       if (!mine()) return;
@@ -278,8 +301,59 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
   }
 
   const tabs = () => store.config().run === "tabs";
-  /** งานที่ต้องรอแท็บคนงาน ไม่เปิดเป็น agent เบื้องหลังเอง */
-  const forTabs = (t: store.Task) => tabs() && !!t.auto && !t.background;
+  const startedAt = Date.now();
+  /** แท็บที่เปิดค้างอยู่ใช้เวลาครู่หนึ่งกว่าจะรายงานตัวกับ server ที่เพิ่งเปิด */
+  const warmingUp = () => Date.now() - startedAt < (opts.graceMs ?? 15_000);
+  const sessionsOf = (p: store.Project) => terminals.view().filter((s) => s.cwd && (store.repoRoot(s.cwd) ?? s.cwd) === p.path);
+  const hasWorker = (p: store.Project) => sessionsOf(p).some((s) => s.worker);
+  /** งานที่ต้องรอแท็บคนงาน: มีแท็บของโปรเจกต์นี้อยู่แต่ยังไม่ว่าง ไม่มีแท็บเลยจึงทำเบื้องหลัง */
+  const forTabs = (t: store.Task) => tabs() && !!t.auto && !t.background && (warmingUp() || hasWorker(store.project(t.projectId)!));
+
+  /** โปรเจกต์ที่กำลังเปิดแท็บคนงาน และโปรเจกต์ที่เพิ่งเปิดไม่สำเร็จ (เวลาที่ลองใหม่ได้) */
+  const opening = new Map<string, { at: number; id?: string }>();
+  const openFailed = new Map<string, number>();
+  let shutdown = false;
+  function failOpening(p: store.Project, reason: string) {
+    opening.delete(p.id);
+    openFailed.set(p.id, Date.now() + 5 * 60_000);
+    console.error(`เปิดแท็บคนงานของ ${p.name} ใน Arctri ไม่สำเร็จ: ${reason}`);
+  }
+
+  /** เปิดแท็บคนงานใน Arctri เมื่อไม่พอ คืน true ถ้าการ์ดต้องรอแท็บที่กำลังเปิด */
+  function openingTab(t: store.Task): boolean {
+    if (!tabs() || !t.auto || t.background || warmingUp()) return false;
+    const max = store.config().arctriTabs;
+    if (!(max > 0)) return false;
+    const p = store.project(t.projectId)!;
+    if (t.place === "folder" && store.tasks(p).some((o) => o.status === "running" && o.place === "folder" && !o.adopted)) return false;
+    const sessions = sessionsOf(p);
+    const workers = sessions.filter((s) => s.worker);
+    const pending = opening.get(p.id);
+    if (pending) {
+      if (pending.id && workers.some((s) => terminals.arctri(s.sessionId)?.session === pending.id)) opening.delete(p.id);
+      else if (Date.now() - pending.at < (opts.openMs ?? 90_000)) return true;
+      else failOpening(p, "แท็บใหม่ไม่มารายงานตัว");
+      return false;
+    }
+    if ((openFailed.get(p.id) ?? 0) > Date.now() || workers.length >= max) return false;
+    // ตัวที่กำลังทักทายหรือรอตัวรอต่อกลับมา กำลังจะว่าง ไม่ต้องเปิดเพิ่ม
+    if (workers.some((s) => s.accepts && (terminals.greeting(s.sessionId)
+      || !(s.working || delivering.has(s.sessionId) || cliTasks(s.sessionId, "running").length)))) return false;
+    const callers = sessions.flatMap((s) => {
+      const tab = terminals.arctri(s.sessionId);
+      return tab && !opened.has(tab.session) ? [tab] : [];
+    });
+    if (!callers.length) return false;
+    const state: { at: number; id?: string } = { at: Date.now() };
+    opening.set(p.id, state);
+    arctri.open(callers, p.path).then((id) => {
+      if (shutdown) return;
+      store.addOpenedTab(id);
+      opened.set(id, Date.now());
+      state.id = id;
+    }).catch((e) => { if (!shutdown && opening.get(p.id) === state) failOpening(p, e.message); });
+    return true;
+  }
 
   /** งานของทีม AI ไปให้ claude ใน terminal ที่ว่าง แบบ tabs ไปเฉพาะแท็บคนงาน แบบอื่นรับเฉพาะงานใหม่ */
   function route(t: store.Task): string | undefined {
@@ -377,6 +451,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
         deliver(store.updateTask(task.id, { session: sid, routed: true }));
         continue;
       }
+      if (openingTab(task)) continue;
       if (forTabs(task)) continue;
       if (live.size >= max && !task.startNow) continue;
       // โฟลเดอร์จริงแก้ได้ทีละงาน
@@ -652,7 +727,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       // บัญชีอื่นไม่เกี่ยวกับบอร์ด ตอบว่างเพื่อให้ terminal ทำงานต่อตามปกติ
       if (!store.ownAccount(String(body.config_dir ?? ""))) return json({ output: null });
       if (typeof body.config_dir === "string") store.rememberConfigDir(body.config_dir);
-      return json({ output: await terminals.hook(body, signal, clients.size > 0) });
+      return json({ output: await terminals.hook({ ...body, arctri: arctri.valid(body.arctri) }, signal, clients.size > 0) });
     }
     if (path === "/api/wake") {
       if (!store.ownAccount(String(body.config_dir ?? ""))) return json({ message: null, done: true });
@@ -660,7 +735,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       const sid = String(body.session_id ?? "");
       if (!sid) return json({ message: null, done: true });
       return json(await terminals.wake(sid, String(body.cwd ?? ""), signal, opts.wakeHoldMs ?? 240_000, body.hook_event_name,
-        { orchestrates: body.orchestrates, worker: body.worker }));
+        { orchestrates: body.orchestrates, worker: body.worker, arctri: arctri.valid(body.arctri) }));
     }
     if (path === "/api/term/message") {
       const text = String(body.text ?? "").trim();
@@ -909,6 +984,6 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     port: server.port!,
     tick,
     sweep,
-    stop() { timers.forEach(clearInterval); live.forEach((l) => l.run.stop(SHUTDOWN)); server.stop(true); },
+    stop() { shutdown = true; timers.forEach(clearInterval); live.forEach((l) => l.run.stop(SHUTDOWN)); server.stop(true); },
   };
 }

@@ -10,14 +10,14 @@ const until = async (f: () => Promise<boolean> | boolean) => { for (let i = 0; i
 const block = (v: object) => `\`\`\`json\n${JSON.stringify(v)}\n\`\`\``;
 
 /** server แบบ tabs กับ claude ที่ผู้ใช้คุยเอง (own) และแท็บคนงาน (w1) */
-async function setup(config: Partial<store.Config> = { run: "tabs" }) {
+async function setup(graceMs = 60_000, config: Partial<store.Config> = { run: "tabs" }) {
   const { repo } = sandbox();
   store.saveConfig(config);
   const p = store.addProject(repo);
   const spawned: string[] = [];
   const agent = (o: AgentOptions) => (spawned.push(o.role), { busy: false, ask: () => new Promise<string>(() => {}), say() {}, interrupt() {}, kill() {} });
   const sessions = [{ sessionId: "own", cwd: repo, pid: 1, kind: "interactive", status: "idle" }, { sessionId: "w1", cwd: repo, pid: 2, kind: "interactive", status: "idle" }];
-  const s = createServer({ port: 0, token: "secret", wakeHoldMs: 20_000, list: async () => sessions, deps: { agent } });
+  const s = createServer({ port: 0, token: "secret", wakeHoldMs: 20_000, graceMs, list: async () => sessions, deps: { agent } });
   const base = `http://127.0.0.1:${s.port}`;
   const post = async (path: string, body: object) => (await (await fetch(base + path, { method: "POST", headers: { authorization: "Bearer secret", "content-type": "application/json" }, body: JSON.stringify(body) })).json()) as any;
   const state = async () => (await (await fetch(`${base}/api/state`, { headers: { authorization: "Bearer secret" } })).json()) as any;
@@ -38,21 +38,34 @@ async function setup(config: Partial<store.Config> = { run: "tabs" }) {
   return { s, repo, p, post, state, hook, link, add, task, spawned, base, close: () => { watch.abort(); s.stop(); } };
 }
 
-test("tabs mode: cards go only to worker tabs and never start a background agent", async () => {
-  const t = await setup();
+test("tabs mode: a worker tab comes first; a busy one makes cards wait", async () => {
+  const t = await setup(0);
   try {
-    await t.link("own");
-    await t.add({ model: "opus" });
-    await Bun.sleep(1300);
-    expect(t.task()).toMatchObject({ status: "queued", background: false });
-    expect(t.spawned).toEqual([]);
     const { woken } = await t.link("w1");
+    await t.add({ model: "opus" });
     expect((await woken).message).toContain("stili:worker");
-    expect(t.task()).toMatchObject({ status: "running", session: "w1", seenBy: "w1" });
+    expect(t.task()).toMatchObject({ status: "running", session: "w1", seenBy: "w1", background: false });
+    await t.add({ title: "ใบที่สอง" });
+    await Bun.sleep(1300);
+    expect(store.allTasks().find((x) => x.title === "ใบที่สอง")!.status).toBe("queued");
+    expect(t.spawned).toEqual([]);
     expect((await t.state()).terminals.sessions.map((x: any) => [x.sessionId, x.worker]).sort()).toEqual([["own", false], ["w1", true]]);
     // ทีมเบื้องหลังยังใช้ได้เมื่อเลือกเอง
     await t.add({ title: "เบื้องหลัง", background: true });
     await until(() => t.spawned.length > 0);
+  } finally {
+    t.close();
+  }
+});
+
+test("tabs mode: with no worker tab the card runs in the background, not in the user's own chat", async () => {
+  const t = await setup(0);
+  try {
+    await t.link("own");
+    await t.add();
+    await until(() => t.spawned.length > 0);
+    expect(t.task()).toMatchObject({ status: "running" });
+    expect(t.task().session).toBeUndefined();
   } finally {
     t.close();
   }
@@ -115,7 +128,7 @@ test("the board is readable and controllable from the terminal", async () => {
     expect(await cli("add", "แก้บั๊ก", "รายละเอียด")).toContain("REP-1");
     expect(await cli("ls")).toContain("Backlog");
     expect(await cli("start", "rep-1")).toContain("เข้าคิวแล้ว");
-    expect(await cli("ls")).toContain("รอแท็บคนงาน (stili work)");
+    expect(await cli("ls")).toContain("รอคิว");
     const { woken } = await t.link("w1");
     expect((await woken).message).toContain("แก้บั๊ก");
     expect(await cli("ls")).toContain("คนงาน 1");
@@ -159,10 +172,10 @@ test("stili work opens a real claude marked as a worker, with Arctri's settings"
   try {
     const p = Bun.spawn([process.execPath, join(import.meta.dir, "..", "bin", "stili.ts"), "work", "--model", "sonnet"], {
       cwd: repo, stdout: "pipe", stderr: "pipe",
-      env: { ...process.env, STILI_CLAUDE: fake, CLAUDE_CONFIG_DIR: "/other", ARCTRI_CLAUDE_SETTINGS: settings, ARCTRI_MCP_CONFIG: "/m.json" },
+      env: { ...process.env, STILI_CLAUDE: fake, CLAUDE_CONFIG_DIR: "/other", ARCTRI_CLAUDE_SETTINGS: settings, ARCTRI_MCP_CONFIG: "/m.json", ARCTRI_PLUGIN_DIR: root },
     });
     expect(await p.exited).toBe(0);
-    expect((await Bun.file(seen).text()).trim()).toBe(`worker=1 config=none --permission-mode acceptEdits --settings ${settings} --mcp-config=/m.json --model sonnet`);
+    expect((await Bun.file(seen).text()).trim()).toBe(`worker=1 config=none --permission-mode acceptEdits --settings ${settings} --mcp-config=/m.json --plugin-dir=${root} --model sonnet`);
   } finally {
     s.stop();
   }
