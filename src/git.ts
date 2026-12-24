@@ -124,6 +124,12 @@ export async function catchUp(ws: Workspace, waited: string[]): Promise<{ ws: Wo
   return { ws: { ...ws, from }, text: `stili รวม ${ref} ล่าสุดเข้า branch นี้แล้ว` };
 }
 
+/** sha ของไฟล์ทั้งหมดใน worktree ตอนนี้ ใช้ดูว่ารอบหนึ่งมีอะไรเปลี่ยนไหม */
+export async function tree(ws: Workspace): Promise<string> {
+  await run(ws.dir, ["git", "add", "-A"]);
+  return run(ws.dir, ["git", "write-tree"]);
+}
+
 /** commit ที่ค้างใน worktree ของงาน คืน true ถ้า branch มี commit ใหม่จากจุดเริ่ม */
 export async function commit(ws: Workspace, title: string, body: string): Promise<boolean> {
   if (!ws.branch?.startsWith("stili/")) throw new Error("commit ได้เฉพาะ branch ของงาน");
