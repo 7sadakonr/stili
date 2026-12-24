@@ -216,3 +216,57 @@ test("claude sessions that are already open show up as projects, worktrees inclu
     server.stop();
   }
 });
+
+test("a task sent to a CLI session wakes it, and its Stop sends the card to review", async () => {
+  const { repo } = sandbox();
+  const p = store.addProject(repo);
+  let open = true;
+  const server = createServer({
+    port: 0, token: "t", wakeHoldMs: 5000,
+    list: async () => (open ? [{ sessionId: "cli1", cwd: repo, pid: 1, kind: "interactive", status: "idle" }] : []),
+  });
+  const api = async (path: string, body?: object) => {
+    const r = await fetch(`http://127.0.0.1:${server.port}${path}`, {
+      method: body ? "POST" : "GET", body: body && JSON.stringify(body),
+      headers: { authorization: "Bearer t", "content-type": "application/json" },
+    });
+    return { status: r.status, data: (await r.json()) as any };
+  };
+  const hook = (hook_event_name: string, extra: object = {}) => api("/api/hook", { hook_event_name, session_id: "cli1", cwd: repo, ...extra });
+  const wake = () => api("/api/wake", { session_id: "cli1", cwd: repo }).then((r) => r.data);
+  const task = () => store.allTasks().at(-1)!;
+  try {
+    const stream = new AbortController();
+    await fetch(`http://127.0.0.1:${server.port}/api/stream`, { headers: { authorization: "Bearer t" }, signal: stream.signal });
+    const first = wake();
+    await Bun.sleep(300);
+    stream.abort();
+    await api("/api/tasks", { projectId: p.id, sessionId: "cli1", title: "แก้หัวเว็บ" });
+    expect((await first).message).toContain("แก้หัวเว็บ");
+    expect(task()).toMatchObject({ status: "running", session: "cli1", place: "folder" });
+    await hook("Stop", { last_assistant_message: "แก้แล้ว ตรวจด้วย bun test" });
+    expect(task()).toMatchObject({ status: "done", summary: { result: "แก้แล้ว ตรวจด้วย bun test" } });
+
+    // คุยต่อจากการ์ด ปลุก session อีกครั้ง
+    const second = wake();
+    await Bun.sleep(100);
+    await api("/api/say", { taskId: task().id, text: "เปลี่ยนสีด้วย" });
+    expect((await second).message).toContain("เปลี่ยนสีด้วย");
+    expect(task().status).toBe("running");
+    await hook("UserPromptSubmit", { prompt: "ช่วยดู login" });
+    const s = (await api("/api/state")).data.terminals.sessions[0];
+    expect(s).toMatchObject({ prompt: "ช่วยดู login", working: true, projectId: p.id });
+
+    // ตัวรอเก่าถูกแทนต้องเลิกไป
+    const old = wake();
+    await Bun.sleep(100);
+    const newer = wake();
+    expect(await old).toEqual({ message: null, done: true });
+    await hook("SessionEnd");
+    expect((await newer).done).toBe(true);
+    expect(task()).toMatchObject({ status: "stopped" });
+
+  } finally {
+    server.stop();
+  }
+});

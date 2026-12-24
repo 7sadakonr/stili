@@ -48,7 +48,8 @@ async function hook() {
     // ส่งเฉพาะที่ใช้ ผลของ tool อาจใหญ่มาก
     body: JSON.stringify({
       hook_event_name: i.hook_event_name, session_id: i.session_id, cwd: i.cwd, agent_id: i.agent_id,
-      source: i.source, tool_name: i.tool_name, tool_input: i.tool_input, last_assistant_message: i.last_assistant_message?.slice(0, 300),
+      source: i.source, tool_name: i.tool_name, tool_input: i.tool_input, last_assistant_message: i.last_assistant_message?.slice(0, 4000),
+      prompt: i.prompt?.slice(0, 500),
       config_dir: process.env.CLAUDE_CONFIG_DIR ?? "",
     }),
     signal: AbortSignal.timeout(i.hook_event_name === "PermissionRequest" ? 3_500_000 : 4000),
@@ -60,9 +61,37 @@ async function hook() {
   if (output) console.log(JSON.stringify(output));
 }
 
+/** hook แบบ asyncRewake: รอข้อความจากหน้าเว็บ แล้วออกด้วยรหัส 2 เพื่อปลุก session */
+async function wake() {
+  if (process.env.STILI_AGENT || process.env.CLAUDE_CODE_ENTRYPOINT?.startsWith("sdk")) return;
+  const i = JSON.parse(await Bun.stdin.text());
+  const end = Date.now() + 23 * 3600_000;
+  while (Date.now() < end && process.ppid > 1) {
+    const info = store.readJson<Info | null>(serverFile(), null);
+    if (info) try {
+      const res = await fetch(`http://127.0.0.1:${info.port}/api/wake`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${info.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ session_id: i.session_id, cwd: i.cwd, config_dir: process.env.CLAUDE_CONFIG_DIR ?? "" }),
+        signal: AbortSignal.timeout(280_000),
+      });
+      if (res.ok) {
+        const { message, done } = (await res.json()) as { message: string | null; done?: boolean };
+        if (message) { console.error(message); process.exit(2); }
+        if (done) return;
+        continue;
+      }
+    } catch {}
+    // server ปิดอยู่หรือกำลังเปิดใหม่
+    await Bun.sleep(3000);
+  }
+}
+
 async function main([cmd, ...args]: string[]) {
   if (cmd === "hook") {
     await hook().catch(() => {});
+  } else if (cmd === "wake") {
+    await wake().catch(() => {});
   } else if (cmd === "serve") {
     const { createServer } = await import("../src/server");
     const info = { pid: process.pid, port: Number(flag(args, "--port") ?? process.env.STILI_PORT ?? 4777), token: store.token() };

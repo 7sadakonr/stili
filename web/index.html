@@ -45,7 +45,7 @@
 </main>
 
 <main id="terminals" hidden>
-  <p class="m">session ของ Claude Code ที่เปิดอยู่ในเครื่องนี้ ข้อความที่ฝากจะส่งตอน agent ทำงานขั้นถัดไป ปลุก session ที่ว่างอยู่ไม่ได้</p>
+  <p class="m">session ของ Claude Code ที่เปิดอยู่ในเครื่องนี้ session ที่ "รับได้ทันที" จะถูกปลุกเมื่อคุณส่งข้อความ ตัวอื่นได้รับตอนทำงานขั้นถัดไป</p>
   <div id="sessions"></div>
 </main>
 
@@ -61,9 +61,9 @@
       <label>ความสำคัญ<select id="taskPriority"><option value="1">ด่วน</option><option value="2">สูง</option><option value="3" selected>ปกติ</option><option value="4">ต่ำ</option></select></label>
       <label>รองานนี้เสร็จก่อน<select id="taskBlocker"></select></label>
     </div>
-    <details>
+    <label>ให้ใครทำ<select id="taskTeam"></select></label>
+    <details id="teamOnly">
       <summary>เพิ่มเติม</summary>
-      <label>ทีม<select id="taskTeam"></select></label>
       <button type="button" id="manage">จัดการทีมที่บันทึกไว้</button>
       <fieldset>
         <legend>ทำที่</legend>

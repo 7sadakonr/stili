@@ -33,6 +33,9 @@ export function worker(id: string, name: string, role: string, model: string): M
   return { id, name, model, prompt, canEdit: true, lead: false };
 }
 
+/** งานที่ส่งให้ claude ใน terminal ไม่มีทีมของ stili */
+export const cliTeam = (): Team => ({ id: "cli", name: "claude ใน terminal", members: [], finish: "branch", maxRounds: 1, maxMinutes: 1 });
+
 /** ทีมตั้งต้นของงานที่ AI จัดเอง worker ถูกเพิ่มเมื่อ Advisor แบ่งงาน */
 export function autoTeam(): Team {
   const c = config();

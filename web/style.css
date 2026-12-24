@@ -39,6 +39,7 @@ main{flex:1;display:grid;gap:12px;padding:12px;min-height:0}
 .column h2{display:flex;gap:8px;align-items:center}
 .cards{overflow-y:auto;flex:1;min-height:60px}
 .card{display:block;width:100%;text-align:left;padding:8px 10px;margin-bottom:8px;overflow-wrap:anywhere}
+.card.live{border-style:dashed}
 .card.sel{border-color:var(--acc);background:color-mix(in srgb,var(--acc) 10%,var(--panel))}
 .card>span{display:block}
 .card .line{display:flex;justify-content:space-between;gap:8px}

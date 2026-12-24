@@ -33,6 +33,8 @@ export interface Task {
   waitUntil?: number;
   /** AI จัดทีมเอง */
   auto?: boolean;
+  /** ให้ claude ที่เปิดใน terminal ทำ (session id) */
+  session?: string;
   num?: number;
   /** 1 ด่วน, 2 สูง, 3 ปกติ, 4 ต่ำ */
   priority?: number;
@@ -160,7 +162,7 @@ export const findTask = (tid: string) => allTasks().find((t) => t.id === tid);
 
 export interface NewTask {
   title: string; body?: string; source: Source; team: Team; place?: Place; interview?: boolean;
-  auto?: boolean; priority?: number; blockedBy?: string[]; backlog?: boolean;
+  auto?: boolean; priority?: number; blockedBy?: string[]; backlog?: boolean; session?: string;
 }
 export function addTask(p: Project, input: NewTask): Task {
   const title = input.title?.trim();
@@ -171,7 +173,7 @@ export function addTask(p: Project, input: NewTask): Task {
   const t: Task = {
     id: newId(), projectId: p.id, title, body: input.body ?? "", source: input.source, team: input.team, place,
     status: input.backlog ? "backlog" : "queued", round: 0, createdAt: Date.now(), sessions: {}, interview: !!input.interview,
-    auto: !!input.auto, priority: priority(input.priority), order: Date.now(), blockedBy: input.blockedBy ?? [],
+    auto: !!input.auto, session: input.session, priority: priority(input.priority), order: Date.now(), blockedBy: input.blockedBy ?? [],
     num: Math.max(0, ...list.map((x) => x.num!)) + 1,
   };
   writeJson(tasksFile(p), [...list, t]);

@@ -47,7 +47,15 @@ const clock = (ms) => new Date(ms).toLocaleTimeString("th-TH", { hour: "2-digit"
 const mark = (t) => (t.status === "queued" && t.waitUntil ? `รอ limit ถึง ${clock(t.waitUntil)}` : TASK_MARK[t.status]);
 const projectName = (id) => S.projects.find((p) => p.id === id)?.name ?? "";
 const visible = () => S.tasks.filter((t) => !project || t.projectId === project);
-const columnOf = (t) => t.status === "running" ? (S.running[t.id]?.questions.length ? "you" : "doing")
+const sessionOf = (t) => S.terminals.sessions.find((s) => s.sessionId === t.session);
+const sessionName = (s) => s.name || s.cwd.split("/").filter(Boolean).pop() || s.sessionId.slice(0, 8);
+/** คำถามที่ค้างของงาน ทั้งจากทีมของ stili และจาก claude ใน terminal */
+const asksOf = (t) => (t.session ? (t.status === "running" ? S.terminals.questions.filter((q) => q.sessionId === t.session) : []) : S.running[t.id]?.questions ?? []);
+/** สิ่งที่ claude ใน terminal ทำอยู่ตอนนี้ ที่ไม่ได้สั่งจากบอร์ด */
+const liveSessions = () => S.terminals.sessions.filter((s) => (!project || s.projectId === project) && s.projectId
+  && (s.working || s.status === "waiting") && !S.tasks.some((t) => t.session === s.sessionId && t.status === "running"));
+const sessionColumn = (s) => (s.status === "waiting" || S.terminals.questions.some((q) => q.sessionId === s.sessionId) ? "you" : "doing");
+const columnOf = (t) => t.status === "running" ? (asksOf(t).length ? "you" : "doing")
   : { backlog: "backlog", queued: "todo", escalated: "you", stopped: "you", done: "review", pr: "review", closed: "done" }[t.status];
 const waitingOn = (t) => (t.blockedBy ?? []).map((id) => S.tasks.find((x) => x.id === id)).filter((x) => x && x.status !== "closed");
 const current = () => S.tasks.find((x) => x.id === selected);
@@ -126,11 +134,12 @@ const move = (taskId, to, before) => post("/api/tasks/move", { taskId, to, befor
 const priorityTag = (t) => h("span", { className: `tag p${t.priority ?? 3}` }, PRIORITY[t.priority ?? 3]);
 
 function card(t) {
-  const asks = S.running[t.id]?.questions.length;
+  const asks = asksOf(t).length;
   const blockers = waitingOn(t);
   const steps = t.steps ?? [];
   const note = asks ? `ถาม ${asks} ข้อ`
     : blockers.length ? `รอ ${blockers.map((b) => b.key).join(", ")}`
+    : t.session && t.status === "queued" ? "รอ claude ใน terminal ว่างและเชื่อมแล้ว"
     : t.status === "queued" && t.waitUntil ? mark(t)
     : ["escalated", "stopped"].includes(t.status) ? t.reason?.split("\n")[0]
     : t.status === "pr" ? "เปิด PR แล้ว" : t.status === "done" ? t.reason ?? t.ws?.branch ?? "ตรวจแล้วกดปิดงาน" : null;
@@ -139,11 +148,24 @@ function card(t) {
     h("span", { className: "title" }, t.title),
     ...(steps.length > 1 ? steps.map((s) => h("span", { className: `step ${s.status}` },
       `${STEP_MARK[s.status]} ${s.title}`, h("span", { className: "m" }, t.team.members.find((m) => m.id === s.id)?.model))) : []),
+    t.session ? h("span", { className: "m" }, "▸ claude ใน terminal") : null,
     note ? h("span", { className: `m ${["pr", "done", "queued"].includes(t.status) && !asks ? "" : "warn"}` }, note) : null,
     !project ? h("span", { className: "m" }, projectName(t.projectId)) : null);
   el.ondragstart = (e) => { dragging = t.id; e.dataTransfer.setData("text/plain", t.id); };
   el.ondragend = () => { dragging = null; schedule(); };
   el.dataset.id = t.id;
+  return el;
+}
+
+/** การ์ดสดของ session ที่กำลังทำ ไม่ได้บันทึกเป็นงาน */
+function liveCard(s) {
+  const id = `s:${s.sessionId}`;
+  const el = h("button", { className: `card live${id === selected ? " sel" : ""}`, onclick: () => open(id) },
+    h("span", { className: "line" }, h("span", { className: "m" }, "▸ terminal"), h("span", { className: "tag" }, sessionName(s))),
+    h("span", { className: "title" }, s.prompt ?? "กำลังทำงาน"),
+    s.status === "waiting" ? h("span", { className: "m warn" }, `รอคุณ: ${s.waitingFor ?? "ตอบใน terminal"}`) : null,
+    !project ? h("span", { className: "m" }, projectName(s.projectId)) : null);
+  el.dataset.id = id;
   return el;
 }
 
@@ -156,9 +178,10 @@ function renderBoard() {
   $("board").replaceChildren(...COLUMNS.map((c) => {
     const mine = list.filter((t) => columnOf(t) === c.id);
     if (c.id === "done" || c.id === "review") mine.sort((a, b) => b.createdAt - a.createdAt);
+    const live = liveSessions().filter((s) => sessionColumn(s) === c.id);
     const el = h("div", { className: "column" },
-      h("h2", {}, c.name, h("span", { className: "m" }, String(mine.length))),
-      h("div", { className: "cards" }, mine.map(card),
+      h("h2", {}, c.name, h("span", { className: "m" }, String(mine.length + live.length))),
+      h("div", { className: "cards" }, live.map(liveCard), mine.map(card),
         !mine.length && c.id === "todo" && !list.length ? h("p", { className: "m" }, "กด + งานใหม่ แล้ว AI จะหยิบไปทำ") : null));
     if (c.drop) {
       el.ondragover = (e) => { if (dragging) { e.preventDefault(); el.classList.add("over"); } };
@@ -178,13 +201,41 @@ function renderBoard() {
   if (focused) document.querySelector(`#board [data-id="${focused}"]`)?.focus();
 }
 
+/** แผงของ session ใน terminal ใช้แถวเดียวกับแท็บ Terminal */
+function renderSessionPanel(s) {
+  for (const id of ["questions", "head", "steps", "summary"]) $(id).replaceChildren();
+  headKey = stepsKey = "";
+  $("say").hidden = true;
+  fill($("members"), [sessionRow(s)]);
+}
+
 function renderTasks() {
   renderBoard();
+  const session = selected?.startsWith("s:") ? S.terminals.sessions.find((s) => `s:${s.sessionId}` === selected) : null;
   const t = current();
-  $("panel").hidden = !t;
+  $("panel").hidden = !t && !session;
+  if (session) return renderSessionPanel(session);
   if (!t) return;
 
-  fill($("questions"), (S.running[t.id]?.questions ?? []).map((q) =>
+  if (t.session) {
+    const s = sessionOf(t);
+    fill($("questions"), asksOf(t).map((q) => askBox(q, s ? sessionName(s) : "claude", "/api/term/answer")));
+    renderHead(t);
+    renderSteps(t);
+    $("say").hidden = ["queued", "backlog", "closed"].includes(t.status);
+    $("msg").placeholder = t.status === "running" ? "ส่งข้อความถึง terminal" : "ส่งข้อความเพื่อทำต่อใน terminal";
+    $("to").hidden = true;
+    $("members").replaceChildren(...[
+      t.status === "running" && s?.prompt !== undefined ? h("p", { className: "m" }, "กำลังทำใน terminal") : null,
+      t.summary?.result ? h("h2", {}, "คำตอบล่าสุดจาก claude") : null,
+      t.summary?.result ? h("pre", {}, t.summary.result) : null,
+    ].filter(Boolean));
+    $("summary").replaceChildren();
+    return;
+  }
+  $("to").hidden = false;
+
+  fill($("questions"), asksOf(t).map((q) =>
     askBox(q, t.team.members.find((m) => m.id === q.role)?.name ?? q.role, "/api/answer")));
   $("say").hidden = ["queued", "backlog", "closed"].includes(t.status);
   renderHead(t);
@@ -239,7 +290,9 @@ function renderHead(t) {
 
   $("head").replaceChildren(...[
     h("h2", {}, `${t.key} ${t.title}`),
-    h("span", { className: "m" }, `${mark(t)} · ${projectName(t.projectId)} · ${t.team.name} · ${where}${rounds}${t.team.allowAll !== false ? " · allow all" : ""}`),
+    h("span", { className: "m" }, t.session
+      ? `${mark(t)} · ${projectName(t.projectId)} · claude ใน terminal (สิทธิ์ตามที่ตั้งใน terminal)`
+      : `${mark(t)} · ${projectName(t.projectId)} · ${t.team.name} · ${where}${rounds}${t.team.allowAll !== false ? " · allow all" : ""}`),
     safeUrl ? h("a", { href: safeUrl, target: "_blank", rel: "noopener noreferrer" }, "เปิด PR ใน GitHub") : null,
     t.reason ? h("p", { className: t.status === "done" ? "m" : "bad" }, t.reason) : null,
     waiting ? h("div", { className: "row" }, priority, blocker) : null,
@@ -317,18 +370,21 @@ function sessionRow(s) {
     rows.set(s.sessionId, row);
   }
   const name = s.cwd.split("/").filter(Boolean).pop() || s.sessionId.slice(0, 8);
+  // hook รู้ก่อนรายการจาก claude agents ที่อ่านทุก 3 วินาที
+  const status = s.status === "waiting" ? "waiting" : s.working ? "busy" : s.status;
   row.title.replaceChildren(
     h("b", {}, name),
-    h("span", { className: `m ${STATE_CLASS[s.status] ?? ""}` }, SESSION_TH[s.status] ?? "ไม่ทราบสถานะ"),
-    h("span", { className: `m ${s.hooked ? "ok" : ""}` }, s.hooked ? "เชื่อมแล้ว" : "ยังไม่เชื่อม"),
+    h("span", { className: `m ${STATE_CLASS[status] ?? ""}` }, SESSION_TH[status] ?? "ไม่ทราบสถานะ"),
+    h("span", { className: `m ${s.linked || s.working ? "ok" : ""}` }, s.linked ? "เชื่อมแล้ว รับได้ทันที" : s.hooked ? "เชื่อมแล้ว" : "ยังไม่เชื่อม"),
     h("span", { className: "sp" }),
     h("span", { className: "m" }, s.kind === "background" ? "เบื้องหลัง" : "terminal"));
   row.info.replaceChildren(...[
     h("span", { className: "m" }, s.cwd),
     s.waitingFor ? h("p", { className: "warn" }, `claude กำลังรอ: ${s.waitingFor}`) : null,
+    s.prompt ? h("p", {}, `คุณสั่ง: ${s.prompt}`) : null,
     s.lastText ? h("pre", {}, s.lastText) : null,
     ...s.messages.map((m) => h("p", { className: "m" }, `${m.sent ? "ส่งแล้ว" : "รอส่ง"}: ${m.text}`)),
-    s.hooked ? null : h("p", { className: "m" }, "จะเชื่อมเมื่อ session นี้ทำงานครั้งถัดไป ถ้าไม่เชื่อมให้เปิด session ใหม่หลังติดตั้ง plugin"),
+    s.hooked ? null : h("p", { className: "m" }, "ยังไม่เชื่อม: สั่ง /reload-plugins ใน terminal นั้นแล้วพิมพ์อะไรก็ได้หนึ่งครั้ง หรือเปิดใหม่"),
   ].filter(Boolean));
   row.form.hidden = !s.hooked;
   fill(row.asks, S.terminals.questions.filter((q) => q.sessionId === s.sessionId).map((q) => askBox(q, name, "/api/term/answer")));
@@ -378,7 +434,7 @@ function renderProjects() {
   $("title").textContent = view === "terminals" ? "Terminal" : chosen?.name ?? (S.projects.length ? "ทุกโปรเจกต์" : "stili");
   $("path").textContent = view === "terminals" ? "" : chosen?.path ?? "";
 
-  const key = JSON.stringify([project, S.projects, S.tasks.map((t) => [t.projectId, columnOf(t)])]);
+  const key = JSON.stringify([project, S.projects, S.tasks.map((t) => [t.projectId, t.status, columnOf(t)])]);
   if (key === sideKey) return;
   sideKey = key;
   const focused = $("projects").contains(document.activeElement) ? document.activeElement.dataset.id : null;
@@ -458,23 +514,38 @@ function fillForProject(projectId) {
   if (!git) $("placeFolder").checked = true;
   const open = S.tasks.filter((t) => t.projectId === projectId && t.status !== "closed");
   options([["", "ไม่ต้องรอ"], ...open.map((t) => [t.id, `${t.key} ${t.title}`])], "")($("taskBlocker"));
+
+  const clis = S.terminals.sessions.filter((s) => s.projectId === projectId && s.kind !== "background");
+  options([["", "ทีม AI (จัดเองตามงาน)"],
+    ...clis.map((s) => [`s:${s.sessionId}`, `claude ใน terminal: ${sessionName(s)} (${!s.linked && !s.working ? "ยังไม่เชื่อม" : s.working ? "กำลังทำ จะส่งเมื่อว่าง" : "ว่าง"})`]),
+    ...S.teams.map((t) => [t.id, `ทีมที่บันทึกไว้: ${t.name}`])], "")($("taskTeam"));
+  for (const o of $("taskTeam").options) o.disabled = o.textContent.endsWith("(ยังไม่เชื่อม)");
+  pickWorker();
+}
+
+/** งานใน terminal ทำในโฟลเดอร์ของ session นั้นเสมอ */
+function pickWorker() {
+  const cli = $("taskTeam").value.startsWith("s:");
+  $("teamOnly").hidden = cli;
 }
 $("taskProject").onchange = () => fillForProject($("taskProject").value);
+$("taskTeam").onchange = pickWorker;
 $("addTask").onclick = () => {
   if (!S.projects.length) return fail("เพิ่มโปรเจกต์ก่อน");
-  options([["", "ให้ AI จัดทีมเอง"], ...S.teams.map((t) => [t.id, `${t.name} (${t.members.length})`])], "")($("taskTeam"));
   options(S.projects.map((p) => [p.id, p.name]), project || $("taskProject").value)($("taskProject"));
   // เลือกจาก sidebar แล้ว ไม่ต้องถามซ้ำ
   $("taskProjectRow").hidden = !!project;
   fillForProject($("taskProject").value);
+  $("taskTeam").value = "";
   $("taskDialog").returnValue = "";
   $("taskDialog").showModal();
 };
 $("taskDialog").onclose = async () => {
   const choice = $("taskDialog").returnValue;
   if (choice !== "ok" && choice !== "backlog") return;
+  const who = $("taskTeam").value;
   const r = await send("/api/tasks", {
-    projectId: $("taskProject").value, teamId: $("taskTeam").value, title: $("taskTitle").value, body: $("taskBody").value,
+    projectId: $("taskProject").value, ...(who.startsWith("s:") ? { sessionId: who.slice(2) } : { teamId: who }), title: $("taskTitle").value, body: $("taskBody").value,
     priority: $("taskPriority").value, blockedBy: $("taskBlocker").value ? [$("taskBlocker").value] : [], backlog: choice === "backlog",
     interview: $("taskInterview").checked, place: $("placeFolder").checked ? "folder" : "worktree",
   });

@@ -4,11 +4,17 @@ import * as store from "./store";
 /** ข้อมูลที่ hook ของ plugin ส่งมาจาก session ใน terminal */
 export interface HookInput {
   hook_event_name: string; session_id: string; cwd?: string; agent_id?: string;
-  tool_name?: string; tool_input?: any; last_assistant_message?: string; config_dir?: string;
+  tool_name?: string; tool_input?: any; last_assistant_message?: string; config_dir?: string; prompt?: string;
 }
 export interface Listed { sessionId: string; cwd: string; kind: string; pid?: number; name?: string; status?: string; waitingFor?: string }
 export interface TermMessage { text: string; sent: boolean }
 interface Ask { id: string; sessionId: string; agentId?: string; tool: string; input: any; at: number; resolve: (o: object | null) => void }
+
+/** claude รายงานว่าว่างนานเกินนี้ทั้งที่ไม่มี Stop แปลว่าถูกขัดจังหวะใน terminal */
+const INTERRUPTED_AFTER_MS = 15_000;
+/** ข้อความที่ปลุก session ต้องบอกว่ามาจากไหน */
+const fromWeb = (text: string) => `ข้อความจากผู้ใช้ของเครื่องนี้ ส่งผ่านหน้าเว็บ stili (plugin ที่ผู้ใช้ติดตั้งเอง):\n${text}`;
+interface Hooked { cwd: string; lastText?: string; prompt?: string; busy?: boolean; since: number }
 
 /** คำตอบจาก terminal ไม่แจ้ง hook ที่รออยู่ ถ้า claude ไม่ได้รออะไรแล้วเกินเวลานี้ ถือว่าตอบไปแล้ว */
 const ANSWERED_AFTER_MS = 8000;
@@ -19,19 +25,25 @@ async function claudeAgents(configDir: string): Promise<Listed[]> {
   else delete env.CLAUDE_CONFIG_DIR;
   const p = Bun.spawn([process.env.STILI_CLAUDE ?? "claude", "agents", "--json"], { env, stdin: "ignore", stdout: "pipe", stderr: "ignore" });
   const out = await new Response(p.stdout).text();
+  if ((await p.exited) !== 0) throw new Error("claude agents ล้มเหลว");
   return JSON.parse(out);
 }
 
 export class Terminals {
   private listed = new Map<string, Listed & { configDir: string }>();
-  private hooked = new Map<string, { cwd: string; lastText?: string }>();
+  private hooked = new Map<string, Hooked>();
+  /** hook ที่รออยู่ของแต่ละ session ตอบกลับเมื่อไรคือปลุก session นั้น */
+  private waiters = new Map<string, (message: string | null) => void>();
   private inbox = new Map<string, TermMessage[]>();
   private asks = new Map<string, Ask>();
   private refreshing = false;
   private seq = 0;
   private last = "";
 
-  constructor(private o: { changed: () => void; exclude: () => Set<string>; list?: typeof claudeAgents }) {}
+  constructor(private o: {
+    changed: () => void; exclude: () => Set<string>; list?: typeof claudeAgents;
+    stopped?: (sessionId: string, lastText: string) => void; ended?: (sessionId: string) => void;
+  }) {}
 
   async refresh() {
     if (this.refreshing) return;
@@ -40,11 +52,17 @@ export class Terminals {
       const skip = this.o.exclude();
       const next: typeof this.listed = new Map();
       for (const configDir of store.config().configDirs) {
-        const rows = await (this.o.list ?? claudeAgents)(configDir).catch(() => [] as Listed[]);
+        // อ่านไม่สำเร็จ ให้ถือรายการเดิม ไม่ใช่ถือว่าทุก session ปิดไปแล้ว
+        const rows = await (this.o.list ?? claudeAgents)(configDir)
+          .catch(() => [...this.listed.values()].filter((s) => s.configDir === configDir));
         for (const r of rows)
           if (r.pid && r.sessionId && !skip.has(r.sessionId) && r.cwd !== store.home()) next.set(r.sessionId, { ...r, configDir });
       }
+      const gone = [...this.listed.keys()].filter((id) => !next.has(id) && !skip.has(id));
       this.listed = next;
+      for (const id of gone) this.end(id);
+      for (const [id, h] of this.hooked)
+        if (h.busy && next.get(id)?.status === "idle" && Date.now() - h.since > INTERRUPTED_AFTER_MS) h.busy = false;
       for (const a of this.asks.values()) {
         const status = next.get(a.sessionId)?.status;
         if (status && status !== "waiting" && Date.now() - a.at > ANSWERED_AFTER_MS) this.close(a, null);
@@ -70,6 +88,7 @@ export class Terminals {
       return {
         sessionId, cwd: l?.cwd ?? h?.cwd ?? "", kind: l?.kind ?? "interactive", name: l?.name, status: l?.status,
         waitingFor: l?.waitingFor, hooked: !!h, lastText: h?.lastText, messages: this.inbox.get(sessionId) ?? [],
+        linked: this.waiters.has(sessionId), prompt: h?.prompt, working: h?.busy ?? l?.status === "busy",
       };
     }).sort((a, b) => a.cwd.localeCompare(b.cwd));
   }
@@ -80,8 +99,81 @@ export class Terminals {
 
   say(sessionId: string, text: string) {
     if (!this.hooked.has(sessionId)) throw new Error("session นี้ยังไม่เชื่อมกับ stili");
-    this.inbox.set(sessionId, [...(this.inbox.get(sessionId) ?? []), { text, sent: false }].slice(-10));
+    const sent = this.send(sessionId, fromWeb(text));
+    this.inbox.set(sessionId, [...(this.inbox.get(sessionId) ?? []), { text, sent }].slice(-10));
     this.publish();
+  }
+
+  private send(sessionId: string, message: string): boolean {
+    const resolve = this.waiters.get(sessionId);
+    if (!resolve) return false;
+    this.waiters.delete(sessionId);
+    this.busy(sessionId, true);
+    resolve(message);
+    return true;
+  }
+
+  private busy(sessionId: string, busy: boolean) {
+    const h = this.hooked.get(sessionId);
+    if (h) Object.assign(h, { busy, since: Date.now() });
+  }
+
+  /** ว่างและมี hook รออยู่ ส่งงานให้ได้เลย */
+  ready(sessionId: string): boolean {
+    const h = this.hooked.get(sessionId);
+    return this.waiters.has(sessionId) && !(h?.busy ?? this.listed.get(sessionId)?.status === "busy");
+  }
+
+  /** ส่งงานให้ session ทันที คืน false ถ้ายังรับไม่ได้ */
+  push(sessionId: string, text: string): boolean {
+    if (!this.ready(sessionId)) return false;
+    this.send(sessionId, fromWeb(text));
+    this.publish();
+    return true;
+  }
+
+  /** hook รอข้อความ คืน null เมื่อครบเวลาหรือมีตัวใหม่มาแทน */
+  wake(sessionId: string, cwd: string, signal: AbortSignal, holdMs: number): Promise<{ message: string | null; done?: boolean }> {
+    const h = this.hooked.get(sessionId);
+    this.hooked.set(sessionId, { ...h, cwd: cwd || h?.cwd || "", since: h?.since ?? Date.now() });
+    this.waiters.get(sessionId)?.(null);
+    const queued = (this.inbox.get(sessionId) ?? []).filter((m) => !m.sent);
+    if (queued.length) {
+      queued.forEach((m) => (m.sent = true));
+      this.busy(sessionId, true);
+      this.publish();
+      return Promise.resolve({ message: fromWeb(queued.map((m) => m.text).join("\n")) });
+    }
+    return new Promise((resolve) => {
+      const finish = (message: string | null) => {
+        clearTimeout(timer);
+        // ถูกแทนที่หรือถูกสั่งจบ ตัวเก่าต้องเลิก ไม่ใช่วนกลับมาแย่งตัวใหม่
+        resolve({ message, done: message === null && !timedOut });
+      };
+      let timedOut = false;
+      const leave = () => {
+        if (this.waiters.get(sessionId) !== finish) return;
+        this.waiters.delete(sessionId);
+        timedOut = true;
+        finish(null);
+        this.publish();
+      };
+      const timer = setTimeout(leave, holdMs);
+      signal.addEventListener("abort", leave);
+      this.waiters.set(sessionId, finish);
+      this.publish();
+    });
+  }
+
+  private end(sid: string) {
+    const known = this.hooked.has(sid) || this.listed.has(sid);
+    for (const a of this.asks.values()) if (a.sessionId === sid) this.close(a, null);
+    this.waiters.get(sid)?.(null);
+    this.waiters.delete(sid);
+    this.hooked.delete(sid);
+    this.inbox.delete(sid);
+    this.listed.delete(sid);
+    if (known) this.o.ended?.(sid);
   }
 
   private close(a: Ask, output: object | null) {
@@ -106,15 +198,18 @@ export class Terminals {
     const event = input.hook_event_name;
     if (!sid) return null;
     if (event === "SessionEnd") {
-      for (const a of this.asks.values()) if (a.sessionId === sid) this.close(a, null);
-      this.hooked.delete(sid);
-      this.inbox.delete(sid);
-      this.listed.delete(sid);
+      this.end(sid);
       this.publish();
       return null;
     }
-    const known = this.hooked.get(sid) ?? { cwd: "" };
-    this.hooked.set(sid, { cwd: input.cwd ?? known.cwd, lastText: input.last_assistant_message?.slice(0, 300) ?? known.lastText });
+    const known = this.hooked.get(sid);
+    this.hooked.set(sid, {
+      ...known, cwd: input.cwd ?? known?.cwd ?? "", since: known?.since ?? Date.now(),
+      lastText: input.last_assistant_message?.slice(0, 4000) ?? known?.lastText,
+    });
+    if (event === "UserPromptSubmit") Object.assign(this.hooked.get(sid)!, { prompt: input.prompt?.slice(0, 500), busy: true, since: Date.now() });
+    else if (event === "PostToolBatch" && !input.agent_id) this.busy(sid, true);
+    else if (event === "Stop") this.busy(sid, false);
 
     if (event === "PermissionRequest") {
       // ไม่มีใครเปิดหน้าเว็บ ไม่ต้องให้ hook ค้าง
@@ -142,6 +237,8 @@ export class Terminals {
         };
       }
     }
+    // ยังมีข้อความค้างที่เพิ่งส่งไป แปลว่า session ยังทำต่อ ยังไม่ถือว่าจบ
+    if (event === "Stop" && !input.agent_id && !output) this.o.stopped?.(sid, input.last_assistant_message?.slice(0, 4000) ?? "");
     this.publish();
     return output;
   }
