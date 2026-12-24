@@ -10,6 +10,7 @@ export interface Found { title: string; body: string; priority: number }
 export type Verdict =
   | { action: "assign"; setup: string; checks: string[]; tasks: Assigned[] }
   | { action: "needs_info"; questions: string[] }
+  | { action: "wait"; for: string[]; reason: string }
   | ({ action: "plan" } & Plan)
   | { action: "dispatch"; tasks: { to: string; instructions: string }[] }
   | { action: "done"; title: string; summary: string; risk?: string; found?: Found[] }
@@ -80,6 +81,10 @@ export function parseVerdict(text: string): Verdict | null {
     if (v.action === "needs_info") {
       const questions = commands(v.questions);
       return questions.length ? { action: "needs_info", questions } : null;
+    }
+    if (v.action === "wait") {
+      if (!Array.isArray(v.for) || !v.for.length || !v.for.every(filled) || !filled(v.reason)) return null;
+      return { action: "wait", for: [...new Set<string>(v.for.map((k: string) => k.trim()))], reason: v.reason.trim() };
     }
     if (v.action === "dispatch")
       return Array.isArray(v.tasks) && v.tasks.length && v.tasks.every((t: any) => filled(t?.to) && filled(t?.instructions)) ? v : null;

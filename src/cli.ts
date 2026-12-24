@@ -3,17 +3,20 @@ import { openCard, openFound } from "./cards";
 import { PLAN_FORMAT, planPath, REVIEWER, WORKER } from "./gate";
 import * as git from "./git";
 import { blockedCommand } from "./guard";
-import { extras, GOAL, INTERVIEW } from "./prompts";
+import { extras, GOAL, INTERVIEW, WAIT, WAIT_RULE } from "./prompts";
 import { runShell, type Deps } from "./runner";
 import * as store from "./store";
 import { ordered, parseVerdict, WORKER_ROLES } from "./verdict";
+import { decide, rejoin } from "./waiting";
 
 const MAX_CHECKS = 3;
 
 const ending = `เมื่อจบ ตอบโดยมีบล็อก \`\`\`json หนึ่งบล็อกท้ายคำตอบเสมอ เลือกหนึ่งอย่าง:
 {"action":"done","title":"หัวข้อ commit/PR","summary":"ทำอะไรไป และตรวจอย่างไรได้ผลอย่างไร","risk":"สิ่งที่อาจพังและวิธีย้อน","checks":["bun test"],"found":[{"title":"บั๊กหรืองานนอกขอบเขตที่เจอ","body":"รายละเอียด","priority":3}]}
 {"action":"needs_info","questions":["คำถาม"]}
+${WAIT}
 {"action":"escalate","reason":"ทำไม่ได้เพราะอะไร"}
+${WAIT_RULE}
 checks คือคำสั่ง shell จริงที่ stili จะรันซ้ำเอง (เทสต์หรือ build ของโปรเจกต์ที่จบเอง) ห้ามใส่คำอธิบาย ไม่มีให้ใส่ []`;
 
 const where = (ws: store.Workspace | undefined) => (ws?.branch
@@ -86,11 +89,12 @@ export async function settle(ctx: Context, task: store.Task, last: string): Prom
     ctx.changed();
     return true;
   };
-  const stuck = (reason: string, awaiting?: "cli") => {
-    if (move({ status: "escalated", reason, awaiting })) ctx.notify(`ต้องให้คนดู: ${task.title}`);
+  const stuck = (reason: string, awaiting?: "cli", patch: Partial<store.Task> = {}) => {
+    if (move({ ...patch, status: "escalated", reason, awaiting })) ctx.notify(`ต้องให้คนดู: ${task.title}`);
   };
   const v = parseVerdict(last);
   const summary = (result: string) => ({ doing: "-", result: result || "(ไม่มีข้อความ)", failed: "-" });
+  if (v && v.action !== "wait" && task.waitErrors) move({ waitErrors: undefined });
   if (task.mode === "goal" && v?.action === "cards") {
     const ids = new Map<string, string>();
     if (!still()) return;
@@ -105,7 +109,7 @@ export async function settle(ctx: Context, task: store.Task, last: string): Prom
   }
   if (v?.action === "needs_info") return stuck(`ต้องการข้อมูลเพิ่ม (ตอบในช่องข้อความ)\n${v.questions.map((q) => `- ${q}`).join("\n")}`, "cli");
   if (v?.action === "escalate") return stuck(v.reason, "cli");
-  if (v?.action !== "done") {
+  if (v?.action !== "done" && v?.action !== "wait") {
     move({ summary: summary(last) });
     return stuck("claude จบรอบโดยยังไม่สรุปงาน ดูคำตอบล่าสุดแล้วส่งข้อความต่อ หรือคุยต่อใน terminal", "cli");
   }
@@ -121,6 +125,24 @@ export async function settle(ctx: Context, task: store.Task, last: string): Prom
     }
   }
   try {
+    if (v.action === "wait") {
+      if (!still()) return;
+      const now = store.findTask(task.id)!;
+      const d = decide(p, now, v);
+      if (d.kind === "escalate") return stuck(d.reason, "cli", d.patch);
+      // การ์ดที่รออยู่ในคิวไม่กัน session จึงรับงานอื่นได้
+      if (d.kind === "wait") { move(d.patch); return; }
+      const running = { ...d.patch, status: "running" as const, awaiting: undefined, reason: undefined };
+      if (d.kind === "retry") {
+        if (move(running)) ctx.say(sid!, again(p, now, d.text));
+        return;
+      }
+      const r = await rejoin(p, { wait: d.wait, waited: d.patch.waited }, now.ws!);
+      // รวมแล้ว from ต้องตรงกับ worktree แม้การ์ดถูกย้ายไประหว่างนั้น
+      store.updateTask(task.id, { ws: r.ws });
+      if (move(running)) ctx.say(sid!, again(p, { ...now, ws: r.ws }, r.text));
+      return;
+    }
     const results: string[] = [];
     let checks = task.checks;
     const ws = task.ws;

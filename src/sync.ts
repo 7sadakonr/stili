@@ -10,9 +10,6 @@ export type Outcome =
   | { kind: "pushed"; ws: Workspace; base: string }
   | { kind: "fix"; ws: Workspace; base: string; text: string };
 
-const ancestor = (dir: string, a: string, b: string) =>
-  git.run(dir, ["git", "merge-base", "--is-ancestor", a, b]).then(() => true, () => false);
-
 /** รวม ref เข้า HEAD ถ้าชนคืนรายชื่อไฟล์ และปล่อย conflict ไว้ให้ agent แก้ */
 async function merge(dir: string, ref: string, message: string): Promise<string | null> {
   try {
@@ -41,11 +38,11 @@ export async function update(p: Project, t: Task, still: () => boolean): Promise
   const fix = (text: string): Outcome => ({ kind: "fix", ws: { ...ws, from: tip }, base: tip, text });
 
   // มีคน push เพิ่มเข้า branch ของ PR
-  if (!(await ancestor(dir, `origin/${branch}`, "HEAD"))) {
+  if (!(await git.ancestor(dir, `origin/${branch}`, "HEAD"))) {
     const clash = await merge(dir, `origin/${branch}`, `รวมงานที่ push เพิ่มเข้า ${branch}`);
     if (clash) return { kind: "fix", ws, base: tip, text: `มีคน push เพิ่มเข้า PR นี้ และชนกับงานในเครื่อง ในไฟล์:\n${clash}\n${RESOLVE}` };
   }
-  if (!(await ancestor(dir, tip, "HEAD"))) {
+  if (!(await git.ancestor(dir, tip, "HEAD"))) {
     const clash = await merge(dir, tip, `รวม ${base} ล่าสุดเข้า ${branch}`);
     if (clash) return fix(`${base} ขยับหลังเปิด PR stili รวม origin/${base} เข้า branch นี้แล้วชนกันในไฟล์:\n${clash}\n${RESOLVE}`);
   }

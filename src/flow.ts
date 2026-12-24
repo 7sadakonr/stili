@@ -9,12 +9,14 @@ import * as store from "./store";
 import { CONTINUE, Run, type Work } from "./runner";
 import type { Step } from "./store";
 import { worker, type Member } from "./teams";
+import { decide, rejoin } from "./waiting";
 import { ordered, parseReview, parseVerdict, type Card, type Found, type Verdict } from "./verdict";
 
 const MAX_TURNS = 10;
 const NOTHING = "ไม่มีอะไรต้อง merge อ่านคำตอบแล้วกดปิดงาน";
 type Assign = Extract<Verdict, { action: "assign" }>;
 type Done = Extract<Verdict, { action: "done" }>;
+type Wait = Extract<Verdict, { action: "wait" }>;
 
 export class Flow extends Run {
   private locks = new Map<string, Promise<unknown>>();
@@ -78,6 +80,12 @@ export class Flow extends Run {
         if (v?.action === "needs_info")
           return this.finish("escalated", { reason: `ต้องการข้อมูลเพิ่ม (ตอบในช่องข้อความ)\n${v.questions.map((q) => `- ${q}`).join("\n")}` });
         const goal = this.task.mode === "goal";
+        if (v?.action === "wait" && !goal) {
+          prompt = await this.hold(v);
+          if (prompt === null) return;
+          continue;
+        }
+        if (v && this.task.waitErrors) this.update({ waitErrors: undefined });
         if (v?.action === "cards" && goal) return this.openCards(v.cards);
         if (v?.action === "done" && !goal) {
           prompt = await this.close(v);
@@ -87,7 +95,7 @@ export class Flow extends Run {
         if (v?.action !== "assign" || goal) {
           if (++bad > 2) return this.finish("escalated", { reason: "Orchestrator ตอบผิดรูปแบบ" });
           prompt = goal ? "จบคำตอบด้วยบล็อก ```json แบบ cards (ไม่เกิน 12 ใบ ห้ามรอกันเป็นวง), needs_info หรือ escalate"
-            : "อ่านคำสั่งไม่ได้ จบคำตอบด้วยบล็อก ```json แบบ assign, needs_info, done หรือ escalate (assign ต้องมีไม่เกิน 8 งาน และห้ามรอกันเป็นวง)";
+            : "อ่านคำสั่งไม่ได้ จบคำตอบด้วยบล็อก ```json แบบ assign, needs_info, wait, done หรือ escalate (assign ต้องมีไม่เกิน 8 งาน และห้ามรอกันเป็นวง, wait ต้องมีรหัสการ์ดใน for และ reason)";
           continue;
         }
         await this.assign(v);
@@ -99,6 +107,27 @@ export class Flow extends Run {
       prompt = `งานย่อยเสร็จและรวมแล้ว:\n${this.steps.map((s) => `## ${s.title}\n${s.report ?? ""}`).join("\n")}\n\nตรวจภาพรวม แล้วตอบ done หรือ assign งานเพิ่ม`;
     }
     this.finish("escalated", { reason: `เกิน ${MAX_TURNS} รอบของ Orchestrator โดยยังไม่จบ` });
+  }
+
+  /** Orchestrator ขอรอการ์ดอื่น คืน prompt ถ้าทำต่อได้เลยหรือขอผิด หรือ null ถ้าพักหรือจบแล้ว */
+  private async hold(v: Wait): Promise<string | null> {
+    await this.idle();
+    // ผู้ใช้อาจแก้การ์ดระหว่างทำ จึงตัดสินจากค่าล่าสุด
+    const d = decide(this.project, store.findTask(this.task.id)!, v);
+    if (d.kind === "escalate") {
+      this.finish("escalated", { ...d.patch, reason: d.reason });
+      return null;
+    }
+    this.update(d.patch);
+    if (d.kind === "retry") return d.text;
+    if (d.kind === "wait") {
+      this.note(`รอ ${d.wait.for.join(", ")} ก่อนทำต่อ: ${v.reason}`);
+      return null;
+    }
+    const r = await this.lock("git", () => rejoin(this.project, { wait: d.wait, waited: d.patch.waited }, this.ws!));
+    this.ws = r.ws;
+    this.update({ ws: r.ws });
+    return r.text;
   }
 
   /** เป้าหมายใหญ่: เปิดการ์ดตามลำดับ แล้วปิดการ์ดเป้าหมาย */

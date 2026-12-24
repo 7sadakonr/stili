@@ -49,6 +49,12 @@ export interface Task {
   /** ลำดับในคอลัมน์ */
   order?: number;
   blockedBy?: string[];
+  /** agent สั่งรอการ์ดอื่น (รหัสแบบ STI-7) มีค่าตั้งแต่สั่งรอจนกลับมาเริ่มทำ */
+  wait?: { for: string[]; reason: string };
+  /** id การ์ดที่เคยขอรอแล้ว กันวนไม่จบ */
+  waited?: string[];
+  /** ขอรอผิดกี่ครั้งติดกัน */
+  waitErrors?: number;
   steps?: Step[];
   checks?: string[]; setup?: string;
   /** ยอด branch หลักที่เคยรวมเข้าการ์ดนี้ ไม่ลองซ้ำกับยอดเดิม */
