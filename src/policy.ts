@@ -7,7 +7,10 @@ export type Decision = "allow" | "ask" | "deny";
 
 // ตาม symlink ของส่วนที่มีอยู่จริง กันการชี้ออกนอกโฟลเดอร์งาน
 function real(path: string): string {
-  if (existsSync(path)) return realpathSync(path);
+  if (existsSync(path)) {
+    // /dev/stdout มีอยู่แต่อ่าน path จริงไม่ได้ ถือว่าอยู่นอกโฟลเดอร์งานเสมอ
+    try { return realpathSync(path); } catch { return "/\0unreadable"; }
+  }
   const parent = dirname(path);
   return parent === path ? path : join(real(parent), basename(path));
 }

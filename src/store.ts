@@ -132,6 +132,8 @@ export interface Config {
   run: "auto" | "tabs";
   /** แท็บคนงานที่ stili เปิดเองใน Arctri ได้ต่อโปรเจกต์ 0 คือไม่เปิด */
   arctriTabs: number;
+  /** งานจากบอร์ดไม่ถามสิทธิ์ บล็อกเฉพาะที่กฎห้าม */
+  allowAll: boolean;
   /** ค่าเริ่มต้นของโปรเจกต์ที่ไม่ได้ตั้งเอง: รวมการ์ดเป็น PR เดียว */
   batching: boolean;
   /** model ของ Permission agent */
@@ -166,7 +168,7 @@ export function writeJson(file: string, value: unknown) {
   renameSync(tmp, file);
 }
 
-const DEFAULTS: Config = { maxTasks: 4, compact: 400_000, summarizerModel: "haiku", advisorModel: "opus", workerModel: "sonnet", reviewerModel: "sonnet", teamSize: 3, permissionModel: "haiku", run: "auto", arctriTabs: 2, batching: true, configDirs: [""], autoStart: true };
+const DEFAULTS: Config = { maxTasks: 4, compact: 400_000, summarizerModel: "haiku", advisorModel: "opus", workerModel: "sonnet", reviewerModel: "sonnet", teamSize: 3, permissionModel: "haiku", run: "auto", arctriTabs: 2, allowAll: false, batching: true, configDirs: [""], autoStart: true };
 export function config(): Config {
   return { ...DEFAULTS, ...readJson<Partial<Config>>(join(home(), "config.json"), {}) };
 }

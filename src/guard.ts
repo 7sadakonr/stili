@@ -64,7 +64,7 @@ function git(args: string[], ctx: GuardContext, cwd: string): string | null {
 
 /** path ที่ลบหรือเขียนทับได้: อยู่ในโฟลเดอร์งาน ไม่ใช่ตัวโฟลเดอร์ และไม่ใช่ข้อมูลของ git หรือ stili */
 function writable(path: string, ctx: GuardContext, cwd: string): boolean {
-  if (path === "/dev/null" || /^(\/private)?\/tmp\/./.test(path)) return true;
+  if (/^\/dev\/(null|stdout|stderr)$/.test(path) || /^(\/private)?\/tmp\/./.test(path)) return true;
   if (/^~|\$/.test(path)) return false;
   const full = resolve(cwd, path);
   if (!inside(ctx.root, full)) return false;
