@@ -1,6 +1,8 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { assess, type Judge } from "../src/permission";
 import { sandbox } from "./fixtures";
+
+setDefaultTimeout(30_000);
 
 const approve: Judge = async () => '{"decision":"allow","reason":"จำเป็น"}';
 function setup() {

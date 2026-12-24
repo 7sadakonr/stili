@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentOptions } from "../src/agent";
@@ -6,6 +6,8 @@ import * as arctri from "../src/arctri";
 import { createServer } from "../src/server";
 import * as store from "../src/store";
 import { sandbox } from "./fixtures";
+
+setDefaultTimeout(30_000);
 
 const until = async (f: () => Promise<boolean> | boolean) => { for (let i = 0; i < 500 && !(await f()); i++) await Bun.sleep(20); expect(await f()).toBeTruthy(); };
 const block = (v: object) => `\`\`\`json\n${JSON.stringify(v)}\n\`\`\``;

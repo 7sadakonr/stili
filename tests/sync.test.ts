@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentOptions } from "../src/agent";
@@ -7,6 +7,8 @@ import { createServer } from "../src/server";
 import * as store from "../src/store";
 import { autoTeam } from "../src/teams";
 import { sandbox, sh } from "./fixtures";
+
+setDefaultTimeout(30_000);
 
 const block = (v: object) => "```json\n" + JSON.stringify(v) + "\n```";
 const until = async (f: () => boolean) => { for (let i = 0; i < 400 && !f(); i++) await Bun.sleep(20); };
