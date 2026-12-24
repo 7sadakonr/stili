@@ -132,6 +132,7 @@ function renderPanel() {
     block("ผล", t.summary?.result),
     block("ที่ไม่สำเร็จ", t.summary?.failed),
     t.decided?.length ? block("ติดแล้วลองใหม่เอง", t.decided.join("\n")) : null,
+    t.loops?.length ? block("รอบที่ทำจนถึงเป้า", t.loops.map((l, i) => `รอบ ${i + 1}: ${l.pass ? "ผ่าน" : `ยังขาด ${l.reason}`}`).join("\n")) : null,
     steps.length ? h("div", {}, h("h3", {}, "งานย่อย"), ...steps.map((s) => h("p", { className: `step ${s.status}` }, `${STEP_MARK[s.status]} ${s.title}`))) : null,
     t.ws?.branch ? h("p", { className: "m" }, `branch ${t.ws.branch}`) : null,
     block("คำสั่งงาน", t.body),

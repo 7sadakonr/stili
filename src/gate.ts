@@ -2,6 +2,7 @@
 // Orchestrator เขียนแผนและสร้าง worker, worker แตกทีมย่อยได้หนึ่งชั้น, reviewer ตรวจ
 import { join, resolve } from "node:path";
 import { blockedCommand } from "./guard";
+import { looping } from "./loop";
 import { refusal } from "./policy";
 import type { HookInput, Spawn, Sub } from "./sessions";
 import type * as store from "./store";
@@ -71,6 +72,12 @@ export function gate(job: Job, input: HookInput, agents: Sub[], pending: Spawn[]
   if (type !== WORKER && type !== REVIEWER) return { deny: `Orchestrator สร้างได้เฉพาะ ${WORKER} และ ${REVIEWER}` };
   const steps = job.task.steps ?? [];
   if (!steps.length) return { deny: `เขียนแผนลง ${planPath(job.root)} ก่อน` };
+  // ผู้ตรวจเป้าหมายตรวจทั้งการ์ด ไม่ผูกกับงานย่อย
+  if (type === REVIEWER && stepOf(String(given.description ?? "")) === "goal" && looping(job.task)) {
+    // ผล pass จากงานครึ่งเดียวจะเปิด PR ได้ จึงต้องรอครบทุกชิ้น
+    const left = steps.filter((s) => s.status !== "done").map((s) => s.id);
+    return left.length ? { deny: `ตรวจ goal ต้องรอ ${left.join(", ")} ผ่านการตรวจก่อน` } : null;
+  }
   const step = steps.find((s) => s.id === stepOf(String(given.description ?? "")));
   if (!step) return { deny: `description ต้องขึ้นต้นด้วย id งานในแผน: ${steps.map((s) => s.id).join(", ")}` };
   if (type === REVIEWER) return null;
