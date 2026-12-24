@@ -2,6 +2,7 @@ import { appendFileSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ClaudeAgent, RateLimited, childEnv, type AgentEvent, type AgentLike, type AgentOptions, type ToolReply, type ToolRequest } from "./agent";
+import { settleCard, type OpenBatchPr } from "./batch";
 import * as git from "./git";
 import { blockedCommand } from "./guard";
 import { assess, what, type Judge } from "./permission";
@@ -18,6 +19,7 @@ export interface Deps {
   prepare: typeof git.prepare;
   openPr: typeof git.openPr;
   merged: typeof git.merged;
+  openBatchPr?: OpenBatchPr;
   emit: (type: string, data: unknown) => void;
   /** model ที่ Permission agent ใช้ ไม่ระบุ = claude จริง */
   judge?: Judge;
@@ -252,6 +254,10 @@ export class Run {
     await this.idle();
     if (this.task.place === "folder") return this.finish("done");
     // คุยกับลูกทีมตรง ๆ หัวหน้ายังไม่ได้ตรวจ จึงไม่เปิด PR ใหม่
+    if (!this.task.prUrl && byLead && this.task.team.finish === "pr" && store.batching(this.project)) {
+      const patch = await settleCard(this.project, this.task, this.ws!, title, summary);
+      return this.finish(patch.status!, patch);
+    }
     if (this.task.prUrl || (byLead && this.task.team.finish === "pr")) {
       const url = await this.deps.openPr(this.ws!, this.task, title, summary);
       return this.finish("pr", { prUrl: url });

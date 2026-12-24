@@ -11,7 +11,7 @@ export type Outcome =
   | { kind: "fix"; ws: Workspace; base: string; text: string };
 
 /** รวม ref เข้า HEAD ถ้าชนคืนรายชื่อไฟล์ และปล่อย conflict ไว้ให้ agent แก้ */
-async function merge(dir: string, ref: string, message: string): Promise<string | null> {
+export async function merge(dir: string, ref: string, message: string): Promise<string | null> {
   try {
     await git.run(dir, ["git", "merge", "--no-ff", "-m", message, ref]);
     return null;
@@ -22,8 +22,18 @@ async function merge(dir: string, ref: string, message: string): Promise<string 
   }
 }
 
-const KEEP = "ของที่เข้ามาถูกรีวิวและ merge แล้ว ต้องคงไว้ ปรับงานของการ์ดนี้ให้เข้ากับมันโดยยังได้ตามเจตนาของการ์ด ข้อความหรือโค้ดเป๊ะ ๆ ในคำสั่งหรือเกณฑ์เดิมที่เขียนก่อนของใหม่เข้ามาถือว่าล้าสมัย เขียนเกณฑ์ผ่านใหม่ให้ตรงกับผลหลังรวม";
-const RESOLVE = `${KEEP}\nอ่าน git log ของฝั่งที่เข้ามาเพื่อเข้าใจเจตนา ห้าม abort merge, rebase หรือ force-push ไม่ต้อง commit ให้มีงานย่อยเดียว`;
+export const KEEP = "ของที่เข้ามาถูกรีวิวและ merge แล้ว ต้องคงไว้ ปรับงานของการ์ดนี้ให้เข้ากับมันโดยยังได้ตามเจตนาของการ์ด ข้อความหรือโค้ดเป๊ะ ๆ ในคำสั่งหรือเกณฑ์เดิมที่เขียนก่อนของใหม่เข้ามาถือว่าล้าสมัย เขียนเกณฑ์ผ่านใหม่ให้ตรงกับผลหลังรวม";
+export const RESOLVE = `${KEEP}\nอ่าน git log ของฝั่งที่เข้ามาเพื่อเข้าใจเจตนา ห้าม abort merge, rebase หรือ force-push ไม่ต้อง commit ให้มีงานย่อยเดียว`;
+
+/** รัน setup แล้วคำสั่งตรวจใน worktree ของการ์ด คืนตัวแรกที่ไม่ผ่าน */
+export async function failing(t: Task, dir: string, checks: string[]): Promise<{ command: string; output: string } | null> {
+  for (const command of [t.setup, ...checks.filter((c) => !t.baseline?.includes(c))]) {
+    if (!command || blockedCommand(command, { root: dir, place: "worktree" })) continue;
+    const r = await runShell(command, dir, `sync-${t.id}`);
+    if (!r.ok && command !== t.setup) return { command, output: r.output };
+  }
+  return null;
+}
 
 /** เรียกเฉพาะการ์ดที่มี PR เปิดอยู่และไม่มีใครทำอยู่ base ต้อง fetch มาแล้ว */
 export async function update(p: Project, t: Task, still: () => boolean): Promise<Outcome> {
@@ -48,13 +58,8 @@ export async function update(p: Project, t: Task, still: () => boolean): Promise
   }
   if ((await git.run(dir, ["git", "rev-parse", "HEAD"])) === (await git.run(dir, ["git", "rev-parse", `origin/${branch}`]))) return same;
 
-  const commands = [t.setup, ...(t.checks ?? []).filter((c) => !t.baseline?.includes(c))];
-  for (const command of commands) {
-    if (!command || blockedCommand(command, { root: dir, place: "worktree" })) continue;
-    const r = await runShell(command, dir, `sync-${t.id}`);
-    if (!r.ok && command !== t.setup)
-      return fix(`${base} ขยับหลังเปิด PR รวมได้ไม่ชน แต่คำสั่งตรวจ \`${command}\` ไม่ผ่าน แก้ให้ผ่าน ${KEEP} ให้มีงานย่อยเดียว:\n${r.output}`);
-  }
+  const bad = await failing(t, dir, t.checks ?? []);
+  if (bad) return fix(`${base} ขยับหลังเปิด PR รวมได้ไม่ชน แต่คำสั่งตรวจ \`${bad.command}\` ไม่ผ่าน แก้ให้ผ่าน ${KEEP} ให้มีงานย่อยเดียว:\n${bad.output}`);
   // ระหว่างตรวจ ผู้ใช้อาจสั่งงานการ์ดนี้แล้ว
   if (!still()) return same;
   await git.run(dir, ["git", "push", "origin", branch]);

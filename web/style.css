@@ -52,7 +52,9 @@ main{flex:1;display:grid;gap:12px;padding:12px;min-height:0}
 .chip button{border:0;background:none;padding:0 4px}
 .quick{width:100%;margin-bottom:8px}
 #teamSizeRow select,#permissionRow select{display:block;width:100%;margin-top:4px}
-#autoPickRow{display:flex;gap:6px;align-items:center}
+#autoPickRow,#batchingRow,#keepUpRow{display:flex;gap:6px;align-items:center}
+#batch{display:flex;flex:none;flex-wrap:wrap;gap:4px 12px;max-height:72px;overflow:auto;overflow-wrap:anywhere}
+#batch span{min-width:0;white-space:pre-wrap}
 #say button{flex:none}
 .tag.ai{color:var(--acc)}
 #hint{margin-bottom:8px}
