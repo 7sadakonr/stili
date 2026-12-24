@@ -51,6 +51,7 @@ export async function assess(r: Request, judge: Judge = askModel): Promise<Rulin
   if (r.tool.startsWith("mcp__")) return rule("ask", "เครื่องมือ MCP ต่อกับบริการภายนอก");
   const no = refusal(r.tool, r.input, r.ctx);
   if (no) return rule("deny", no);
+  if (config().allowAll) return rule("allow", "ตั้งให้อนุญาตทั้งหมด");
   const input = r.tool === "Bash" ? { ...r.input, command: withoutCd(String(r.input?.command ?? ""), r.ctx.root) } : r.input;
   if (decide(r.tool, input, { ...r.ctx, allowAll: false }) === "allow") return rule("allow", "อยู่ในโฟลเดอร์งาน");
 

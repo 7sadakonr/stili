@@ -130,6 +130,8 @@ export interface Config {
   teamSize: number;
   /** "tabs": งานของทีม AI ไปที่แท็บ `stili work` เท่านั้น ไม่รันเบื้องหลังเอง */
   run: "auto" | "tabs";
+  /** งานจากบอร์ดไม่ถามสิทธิ์ บล็อกเฉพาะที่กฎห้าม */
+  allowAll: boolean;
   /** ค่าเริ่มต้นของโปรเจกต์ที่ไม่ได้ตั้งเอง: รวมการ์ดเป็น PR เดียว */
   batching: boolean;
   /** model ของ Permission agent */
@@ -160,7 +162,7 @@ export function writeJson(file: string, value: unknown) {
   renameSync(tmp, file);
 }
 
-const DEFAULTS: Config = { maxTasks: 4, compact: 400_000, summarizerModel: "haiku", advisorModel: "opus", workerModel: "sonnet", reviewerModel: "sonnet", teamSize: 3, permissionModel: "haiku", run: "auto", batching: true, configDirs: [""], autoStart: true };
+const DEFAULTS: Config = { maxTasks: 4, compact: 400_000, summarizerModel: "haiku", advisorModel: "opus", workerModel: "sonnet", reviewerModel: "sonnet", teamSize: 3, permissionModel: "haiku", run: "auto", allowAll: false, batching: true, configDirs: [""], autoStart: true };
 export function config(): Config {
   return { ...DEFAULTS, ...readJson<Partial<Config>>(join(home(), "config.json"), {}) };
 }

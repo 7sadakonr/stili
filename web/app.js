@@ -683,12 +683,14 @@ function renderBatch(chosen) {
   $("batch").replaceChildren(...parts);
 }
 $("permissionModel").onchange = () => post("/api/settings", { permissionModel: $("permissionModel").value });
+$("allowAll").onchange = () => post("/api/settings", { allowAll: $("allowAll").checked });
 $("teamSize").onchange = () => post("/api/settings", { teamSize: Number($("teamSize").value) });
 $("batching").onchange = () => post("/api/settings", { projectId: project, batching: $("batching").checked });
 $("keepUp").onchange = () => post("/api/settings", { projectId: project, keepUp: $("keepUp").checked });
 $("autoPick").onchange = () => post("/api/settings", { projectId: project, autoPick: $("autoPick").checked });
 
 function render() {
+  $("allowAll").checked = S.settings.allowAll === true;
   renderProjects();
   renderControls();
   renderComposer();
