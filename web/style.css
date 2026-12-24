@@ -72,6 +72,14 @@ main{flex:1;display:grid;gap:12px;padding:12px;min-height:0}
 .term.over{border-color:var(--acc);background:color-mix(in srgb,var(--acc) 10%,var(--panel))}
 .stop{display:inline-block;font-size:12px;color:var(--bad);border:1px solid var(--line);border-radius:6px;padding:1px 8px;cursor:pointer}
 .card.sel{border-color:var(--acc);background:color-mix(in srgb,var(--acc) 10%,var(--panel))}
+/* กำลังทำ: ขอบเรืองแสงและจุดกะพริบ ใช้เงา inset ด้วยเพราะ .cards ตัดเงาด้านนอก */
+.pulse{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--acc);margin-right:5px}
+.now{color:var(--acc);font-size:12px;font-weight:600}
+.card.run,.term.run{position:relative;border-color:var(--acc)}
+.card.run::after,.term.run::after{content:'';position:absolute;inset:-1px;border-radius:inherit;pointer-events:none;box-shadow:inset 0 0 0 1px var(--acc),inset 0 0 10px var(--acc),0 0 8px var(--acc)}
+.pulse,.dot.busy,.card.run::after,.term.run::after{animation:glow 2s ease-in-out infinite;animation-delay:var(--beat,0s)}
+@keyframes glow{0%,100%{opacity:.25}50%{opacity:1}}
+@media (prefers-reduced-motion:reduce){.pulse,.dot.busy,.card.run::after,.term.run::after{animation:none}}
 .card>span{display:block}
 .card .line{display:flex;justify-content:space-between;gap:8px}
 .tag{font-size:11px;color:var(--mute)}
