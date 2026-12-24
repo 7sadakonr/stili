@@ -1,4 +1,5 @@
 // การ์ดที่ต้องรอการ์ดอื่น: ตรวจคำขอรอของ agent และเตรียมให้ทำต่อ ใช้ทั้งทีมเบื้องหลังและ claude ใน terminal
+import { satisfied } from "./batch";
 import * as git from "./git";
 import * as store from "./store";
 import type { Verdict } from "./verdict";
@@ -47,7 +48,7 @@ export function decide(p: store.Project, t: store.Task, v: Extract<Verdict, { ac
     });
     asked = [...new Set(asked)];
     // ใบที่ปิดแล้วไม่ทำให้ค้างกัน
-    const open = asked.filter((x) => x.status !== "closed").map((x) => x.id);
+    const open = asked.filter((x) => !satisfied(p, x)).map((x) => x.id);
     if (open.length) blockers(p, t.id, [...old, ...open]);
   } catch (e) {
     const why = `ขอรอ ${v.for.join(", ")} ไม่ได้: ${(e as Error).message}`;
@@ -59,7 +60,7 @@ export function decide(p: store.Project, t: store.Task, v: Extract<Verdict, { ac
   if (!fresh.length)
     return { kind: "escalate", patch: { waitErrors: undefined }, reason: `เคยรอ ${asked.map(key).join(", ")} แล้ว แต่ยังขอรออีก: ${v.reason}` };
   const patch: Patch = { waited: [...waited, ...fresh.map((x) => x.id)], waitErrors: undefined };
-  const open = fresh.filter((x) => x.status !== "closed");
+  const open = fresh.filter((x) => !satisfied(p, x));
   if (!open.length) return { kind: "go", patch, wait: { for: fresh.map(key), reason: v.reason } };
   const wait = { for: open.map(key), reason: v.reason };
   return {

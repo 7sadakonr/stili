@@ -48,9 +48,19 @@ async function post(path, body) {
 }
 
 const clock = (ms) => new Date(ms).toLocaleTimeString("th-TH", { hour: "2-digit", minute: "2-digit" });
-const mark = (t) => (t.status === "queued" && t.waitUntil ? `รอ limit ถึง ${clock(t.waitUntil)}` : TASK_MARK[t.status]);
+/** สถานะของโหมดรวมเป็น PR เดียว null คือแสดงตามสถานะปกติ */
+const batchMark = (t) => (t.pending && t.status === "done" ? "รอรวมเข้า branch รวม"
+  : t.batched && t.status === "pr" ? (t.batchPr ? "อยู่ใน PR รวม รอคุณ merge" : "รวมเข้า branch รวมแล้ว") : null);
+const mark = (t) => (t.status === "queued" && t.waitUntil ? `รอ limit ถึง ${clock(t.waitUntil)}` : batchMark(t) ?? TASK_MARK[t.status]);
+/** ลิงก์ที่มาจาก server รับเฉพาะ https */
+const link = (url, label) => (url?.startsWith("https://") ? h("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, label) : null);
 const projectName = (id) => S.projects.find((p) => p.id === id)?.name ?? "";
-const visible = () => S.tasks.filter((t) => !project || t.projectId === project);
+const inProject = () => S.tasks.filter((t) => !project || t.projectId === project);
+/** การ์ดบนบอร์ดหลังกรองด้วยช่องค้นหา */
+const visible = () => {
+  const q = $("search").value.trim().toLowerCase();
+  return inProject().filter((t) => !q || `${t.key} ${t.title} ${t.body ?? ""}`.toLowerCase().includes(q));
+};
 const sessionOf = (t) => S.terminals.sessions.find((s) => s.sessionId === t.session);
 const sessionName = (s) => s.name || s.cwd.split("/").filter(Boolean).pop() || s.sessionId.slice(0, 8);
 /** คำถามที่ค้างของงาน ทั้งจากทีมของ stili และจาก claude ใน terminal */
@@ -61,7 +71,7 @@ const liveSessions = () => S.terminals.sessions.filter((s) => (!project || s.pro
 const sessionColumn = (s) => (s.status === "waiting" || S.terminals.questions.some((q) => q.sessionId === s.sessionId) ? "you" : "doing");
 const columnOf = (t) => t.status === "running" ? (asksOf(t).length ? "you" : "doing")
   : { backlog: "backlog", queued: "todo", escalated: "you", stopped: "you", done: "review", pr: "review", closed: "done" }[t.status];
-const waitingOn = (t) => (t.blockedBy ?? []).map((id) => S.tasks.find((x) => x.id === id)).filter((x) => x && x.status !== "closed");
+const waitingOn = (t) => (t.blockedBy ?? []).map((id) => S.tasks.find((x) => x.id === id)).filter((x) => x && !(x.satisfied ?? x.status === "closed"));
 /** เหตุผลที่ agent สั่งรอ ใช้ได้เฉพาะตอนที่การ์ดยังรอครบทุกรหัสนั้น ผู้ใช้เปลี่ยน "รองาน" แล้ว wait ที่ค้างอยู่ถือว่าเก่า */
 const waitOf = (t) => (t.status === "queued" && t.wait?.for.every((key) => S.tasks.some((x) => x.key === key && t.blockedBy?.includes(x.id))) ? t.wait : null);
 /** แถว subagent ของ claude ใน terminal */
@@ -189,7 +199,8 @@ async function moveCard(id, to, before) {
 
 /** ลำดับที่ควร merge และ PR ที่ชนกัน มีความหมายเมื่อรอ merge มากกว่าหนึ่งใบ */
 function prNotes(t) {
-  if (!t.pr || S.tasks.filter((x) => x.projectId === t.projectId && x.pr).length < 2) return [];
+  // การ์ดที่รวมแล้ว merge ทีเดียวผ่าน PR รวม ไม่มีลำดับของตัวเอง
+  if (!t.pr || t.batched || S.tasks.filter((x) => x.projectId === t.projectId && x.pr && !x.batched).length < 2) return [];
   return [
     h("span", { className: "m" }, t.pr.order === 1 ? "① merge ใบนี้ก่อน" : `merge ลำดับ ${t.pr.order}`),
     ...t.pr.clash.map((c) => h("span", { className: "m warn" }, `ชนกับ ${c.key}: ${c.files.map((f) => f.split("/").pop()).join(", ")}`)),
@@ -209,11 +220,12 @@ function card(t) {
     : t.session && t.status === "queued" ? "รอ claude ใน terminal ว่างและเชื่อมแล้ว"
     : t.status === "queued" && t.waitUntil ? mark(t)
     : ["escalated", "stopped"].includes(t.status) ? t.reason?.split("\n")[0]
+    : batchMark(t) ? batchMark(t)
     : t.status === "pr" ? "เปิด PR แล้ว" : t.status === "done" ? t.reason ?? t.ws?.branch ?? "ตรวจแล้วกดปิดงาน" : null;
   const calm = ["pr", "done", "queued", "backlog"].includes(t.status) && !asks;
   const term = t.session ? sessionOf(t) : null;
   const el = h("button", { className: `card${t.id === selected ? " sel" : ""}`, onclick: () => open(t.id), draggable: true },
-    h("span", { className: "line" }, h("span", { className: "m" }, t.key), priorityTag(t)),
+    h("span", { className: "line" }, h("span", { className: "m" }, t.key), (t.priority ?? 3) === 3 ? null : priorityTag(t)),
     h("span", { className: "title" }, t.title),
     ...(t.session && t.orchestrated ? tree(t) : []),
     ...(t.session && !t.orchestrated ? steps.map((s) => subRow({ ...s, activity: term?.agents.find((a) => a.id === s.id)?.activity })) : []),
@@ -292,8 +304,11 @@ function renderBoard() {
     const live = liveSessions().filter((s) => sessionColumn(s) === c.id);
     const scroll = c.cards.scrollTop;
     c.count.textContent = String(mine.length + live.length);
+    // คอลัมน์ว่างแคบลง ยังลากการ์ดมาวางได้ Backlog ต้องกว้างเพราะมีช่องพิมพ์
+    c.el.classList.toggle("empty", c.id !== "backlog" && !mine.length && !live.length);
     c.cards.replaceChildren(...[...live.map(liveCard), ...mine.map(card),
-      !mine.length && c.id === "todo" && !list.length ? h("p", { className: "m" }, "พิมพ์งานในช่องล่าง แล้ว AI จะหยิบไปทำ") : null].filter(Boolean));
+      !mine.length && c.id === "backlog" && !list.length && $("search").value ? h("p", { className: "m" }, "ไม่พบการ์ด กด Esc เพื่อล้างคำค้น") : null,
+      !mine.length && c.id === "todo" && !list.length && !$("search").value ? h("p", { className: "m" }, "พิมพ์งานในช่องล่าง แล้ว AI จะหยิบไปทำ") : null].filter(Boolean));
     c.cards.scrollTop = scroll;
   }
   if (focused) document.querySelector(`#board .cards [data-id="${focused}"]`)?.focus();
@@ -422,13 +437,15 @@ let headKey = "";
 function renderHead(t) {
   const others = S.tasks.filter((x) => x.projectId === t.projectId && x.id !== t.id && x.status !== "closed");
   const clis = terminalsOf(t.projectId);
-  const pending = waitingOn(t);
+  const owner = S.projects.find((p) => p.id === t.projectId);
+  const batching = owner?.batching === true;
+    const pending = waitingOn(t);
   const wait = waitOf(t);
   const waitText = wait ? `รอ ${(pending.length ? pending.map((x) => x.key) : wait.for).join(", ")} แล้วจะทำต่อเอง: ${wait.reason}` : null;
-  const key = JSON.stringify([t, others.map((x) => x.id), waitText, !!S.running[t.id], clis.map((s) => [s.sessionId, sessionName(s)])]);
+    const key = JSON.stringify([t, others.map((x) => x.id), waitText, !!S.running[t.id], clis.map((s) => [s.sessionId, sessionName(s)]), batching, owner?.batch]);
   if (key === headKey) return;
   headKey = key;
-  const safeUrl = t.prUrl?.startsWith("https://") ? t.prUrl : null;
+  const batchLink = link(t.batchPr, "เปิด PR รวมใน GitHub");
   const where = t.place === "folder" ? "โฟลเดอร์จริง" : t.ws?.branch ?? "worktree แยก";
   const rounds = !t.auto && t.status === "running" && t.team.members.length > 1 ? ` · รอบ ${t.round}/${t.team.maxRounds}` : "";
   const busy = !!S.running[t.id] || t.status === "running";
@@ -458,7 +475,10 @@ function renderHead(t) {
     h("span", { className: "m" }, t.session
       ? `${mark(t)} · ${projectName(t.projectId)} · claude ใน terminal (${t.adopted ? "สิทธิ์ตามที่ตั้งใน terminal" : "Permission agent ตัดสินสิทธิ์"})`
       : `${mark(t)} · ${projectName(t.projectId)} · ${t.team.name} · ${where}${rounds}${t.team.allowAll !== false ? " · allow all" : ""}`),
-    safeUrl ? h("a", { href: safeUrl, target: "_blank", rel: "noopener noreferrer" }, "เปิด PR ใน GitHub") : null,
+    link(t.prUrl, "เปิด PR ใน GitHub"),
+    batchLink ? h("div", {}, batchLink) : null,
+    // ยังไม่มี PR หรือไม่มี remote ต้องรู้ชื่อ branch ที่งานเข้าไปอยู่
+    !batchLink && t.batched && owner?.batch?.id === t.batched.id ? h("span", { className: "m" }, `branch รวม: ${owner.batch.branch}`) : null,
     t.openedBy ? h("span", { className: "m" }, `${OPENED[t.openedBy.kind]}${t.openedBy.task ? ` (${S.tasks.find((x) => x.id === t.openedBy.task)?.key ?? ""})` : ""}`) : null,
     t.reason ? h("p", { className: t.status === "done" || t.awaiting || t.status === "closed" ? "m" : "bad" }, t.reason) : null,
     waitText ? h("p", { className: "m" }, waitText) : null,
@@ -477,9 +497,9 @@ function renderHead(t) {
       moveTo,
       assignable ? who : null,
       busy || t.status === "queued" ? act("หยุดงาน", () => post("/api/stop", { taskId: t.id })) : null,
-      !busy && ["done", "pr", "escalated", "stopped"].includes(t.status) ? act("ปิดงาน (เสร็จ)", () => move(t.id, "closed"), t.status === "done" ? "pri" : "") : null,
+      !busy && ["done", "pr", "escalated", "stopped"].includes(t.status) ? act("ปิดงาน (เสร็จ)", () => move(t.id, "closed"), t.status === "done" && !t.pending ? "pri" : "") : null,
       !busy && !waiting ? act("เริ่มใหม่ตั้งแต่ต้น", () => post("/api/requeue", { taskId: t.id })) : null,
-      !busy && ["done", "escalated", "stopped"].includes(t.status) && t.ws?.branch ? act("เปิด PR", () => post("/api/pr", { taskId: t.id })) : null),
+      !busy && !t.pending && ["done", "escalated", "stopped"].includes(t.status) && t.ws?.branch ? act(batching ? "รวมเข้า PR รวม" : "เปิด PR", () => post("/api/pr", { taskId: t.id })) : null),
   ].filter(Boolean));
 }
 
@@ -634,11 +654,35 @@ function renderControls() {
   const chosen = S.projects.find((p) => p.id === project);
   $("autoPickRow").hidden = !chosen || view !== "tasks";
   $("autoPick").checked = chosen?.autoPick !== false;
-  $("keepUpRow").hidden = $("autoPickRow").hidden || chosen.git === false;
+  const noGit = $("autoPickRow").hidden || chosen.git === false;
+  // server ที่ยังไม่ restart ไม่ส่ง batching มา จึงไม่แสดงสวิตช์ที่ใช้ไม่ได้
+  $("batchingRow").hidden = noGit || typeof chosen.batching !== "boolean";
+  $("batching").checked = chosen?.batching === true;
+  // เปิดรวม PR แล้วสวิตช์ตามแก้ PR ไม่มีผล
+  $("keepUpRow").hidden = noGit || chosen.batching === true;
   $("keepUp").checked = chosen?.keepUp !== false;
+  renderBatch(chosen);
+}
+
+let batchKey = "";
+/** PR รวมและปัญหาของรอบ ของโปรเจกต์ที่เลือกอยู่ */
+function renderBatch(chosen) {
+  const { branch, prUrl, error } = chosen?.batch ?? {};
+  const key = JSON.stringify([branch, prUrl, error, chosen?.id, S.tasks.map((t) => [t.batched?.id, t.pending, t.status])]);
+  // ไม่วาดซ้ำถ้าไม่เปลี่ยน focus บนลิงก์จะได้ไม่หลุด
+  if (key === batchKey) return;
+  batchKey = key;
+  const mine = S.tasks.filter((t) => t.projectId === chosen?.id);
+  const count = mine.filter((t) => t.batched && t.status === "pr").length, waiting = mine.filter((t) => t.pending).length;
+  const parts = [link(prUrl, "รีวิว PR รวมใน GitHub") ?? (branch ? h("span", { className: "m" }, `branch รวม: ${branch}`) : null),
+    branch ? h("span", { className: "m" }, `รวมแล้ว ${count} ใบ${waiting ? ` · รอรวม ${waiting}` : ""} · ${prUrl ? "PR พร้อมรีวิว" : "กำลังสะสมงาน"}`) : null,
+    branch && !prUrl && count ? h("button", { type: "button", onclick: () => post("/api/batch/publish", { projectId: chosen.id }) }, "เปิด PR ตอนนี้") : null, error ? h("span", { className: "bad" }, `รวมงาน: ${error}`) : null].filter(Boolean);
+  $("batch").hidden = !parts.length;
+  $("batch").replaceChildren(...parts);
 }
 $("permissionModel").onchange = () => post("/api/settings", { permissionModel: $("permissionModel").value });
 $("teamSize").onchange = () => post("/api/settings", { teamSize: Number($("teamSize").value) });
+$("batching").onchange = () => post("/api/settings", { projectId: project, batching: $("batching").checked });
 $("keepUp").onchange = () => post("/api/settings", { projectId: project, keepUp: $("keepUp").checked });
 $("autoPick").onchange = () => post("/api/settings", { projectId: project, autoPick: $("autoPick").checked });
 
@@ -696,11 +740,59 @@ function show(next) {
 $("tabTasks").onclick = () => show("tasks");
 $("tabTerm").onclick = () => show("terminals");
 $("closePanel").onclick = () => open(null);
+/* ---------- ปุ่มลัดแบบ Linear ---------- */
+
+/** รายการให้เลือกด้วยเลขหรือคลิก ใช้ทั้งเปลี่ยนสถานะ ความสำคัญ และดูปุ่มลัด */
+function keyMenu(title, rows) {
+  $("pickTitle").textContent = title;
+  $("pickList").replaceChildren(...rows.map(([key, label, run]) => h("button", { type: "button", className: "pick", onclick: () => { $("pickDialog").close(); run?.(); } },
+    h("kbd", {}, key), label)));
+  $("pickDialog").showModal();
+}
+$("pickDialog").onkeydown = (e) => {
+  const hit = [...$("pickList").children].find((b) => b.firstChild.textContent === e.key);
+  if (hit) { e.preventDefault(); e.stopPropagation(); hit.click(); }
+};
+const showKeys = () => keyMenu("ปุ่มลัด", [["C", "งานใหม่"], ["/", "ค้นหาการ์ด"], ["J K", "การ์ดถัดไป / ก่อนหน้า (หรือลูกศรขึ้นลง)"], ["H L", "คอลัมน์ซ้าย / ขวา"],
+  ["Enter", "เปิดการ์ด"], ["S", "เปลี่ยนสถานะการ์ดที่เลือก"], ["P", "เปลี่ยนความสำคัญ"], ["Esc", "ปิดแผง หรือล้างคำค้น"]]);
+$("keys").onclick = showKeys;
+$("search").oninput = () => schedule();
+$("search").onkeydown = (e) => {
+  if (e.key === "Escape") { e.preventDefault(); $("search").value = ""; $("search").blur(); schedule(); }
+  if (e.key === "Enter") { e.preventDefault(); document.querySelector("#board .cards .card")?.focus(); }
+};
+
+/** ย้าย focus ไปการ์ดข้างเคียง ข้ามคอลัมน์ที่ไม่มีการ์ด */
+function step(down, right) {
+  const lists = columns.map((c) => [...c.cards.querySelectorAll(".card")]);
+  const col = lists.findIndex((l) => l.includes(document.activeElement));
+  if (col < 0) return lists.find((l) => l.length)?.[0]?.focus();
+  const row = lists[col].indexOf(document.activeElement);
+  if (down) return lists[col][Math.min(Math.max(row + down, 0), lists[col].length - 1)].focus();
+  for (let i = col + right; i >= 0 && i < lists.length; i += right)
+    if (lists[i].length) return lists[i][Math.min(row, lists[i].length - 1)].focus();
+}
+
+const MOVES = { KeyJ: [1, 0], ArrowDown: [1, 0], KeyK: [-1, 0], ArrowUp: [-1, 0], KeyH: [0, -1], ArrowLeft: [0, -1], KeyL: [0, 1], ArrowRight: [0, 1] };
 document.addEventListener("keydown", (e) => {
   const typing = e.target.closest("input,textarea,select,dialog");
   if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.code === "KeyC") { e.preventDefault(); $("addTask").click(); }
   if (e.key === "Escape" && selected) open(null);
+  if (view !== "tasks") return;
+  // ใช้ e.code ปุ่มลัดจึงทำงานแม้แป้นพิมพ์เป็นภาษาไทย
+  if (e.code === "Slash") { e.preventDefault(); return e.shiftKey ? showKeys() : $("search").focus(); }
+  if (MOVES[e.code]) { e.preventDefault(); return step(...MOVES[e.code]); }
+  const t = S.tasks.find((x) => x.id === (e.target.closest(".card")?.dataset.id ?? selected));
+  if (!t) return;
+  if (e.code === "KeyS") {
+    e.preventDefault();
+    keyMenu(`ย้าย ${t.key} ไป`, COLUMNS.map((c, i) => [String(i + 1), c.name, () => moveCard(t.id, c.drop)]));
+  }
+  if (e.code === "KeyP") {
+    e.preventDefault();
+    keyMenu(`ความสำคัญของ ${t.key}`, Object.entries(PRIORITY).map(([v, name]) => [v, name, () => post("/api/tasks/update", { taskId: t.id, priority: Number(v) })]));
+  }
 });
 $("say").onsubmit = async (e) => {
   e.preventDefault();

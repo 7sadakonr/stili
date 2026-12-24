@@ -1,7 +1,7 @@
 import { copyFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { childEnv } from "./agent";
-import { stiliDir, type Project, type Task, type Workspace } from "./store";
+import { openBatch, stiliDir, type Project, type Task, type Workspace } from "./store";
 
 export async function run(cwd: string, cmd: string[]): Promise<string> {
   const p = Bun.spawn(cmd, { cwd, env: childEnv(), stdout: "pipe", stderr: "pipe" });
@@ -9,9 +9,6 @@ export async function run(cwd: string, cmd: string[]): Promise<string> {
   if (code !== 0) throw new Error(`${cmd.slice(0, 3).join(" ")}: ${(err || out).trim().slice(-800)}`);
   return out.trim();
 }
-
-export const ancestor = (dir: string, a: string, b: string) =>
-  run(dir, ["git", "merge-base", "--is-ancestor", a, b]).then(() => true, () => false);
 
 export async function baseBranch(dir: string): Promise<string> {
   try {
@@ -21,17 +18,55 @@ export async function baseBranch(dir: string): Promise<string> {
   }
 }
 
+export const ancestor = (dir: string, a: string, b: string) =>
+  run(dir, ["git", "merge-base", "--is-ancestor", a, b]).then(() => true, () => false);
+
+/** sha ของ ref หรือ "" ถ้าไม่มี */
+export const rev = (dir: string, ref: string) => run(dir, ["git", "rev-parse", "--verify", "-q", `${ref}^{commit}`]).catch(() => "");
+
+/** ยอด branch หลักล่าสุด ไม่มี remote ใช้ของในเครื่อง */
+export async function fetchBase(dir: string, base: string): Promise<string> {
+  await run(dir, ["git", "fetch", "origin", base]).catch(() => {});
+  return run(dir, ["git", "rev-parse", "--verify", `origin/${base}`]).catch(() => run(dir, ["git", "rev-parse", "--verify", base]));
+}
+
+/** worktree ของการ์ด มีรอบเปิดอยู่ให้แตกจากยอด branch รวม และรวมยอดล่าสุดเข้า worktree เดิม */
 export async function prepare(p: Project, t: Task): Promise<Workspace> {
   if (t.place === "folder") return { dir: p.path };
-  const base = t.ws?.base ?? (await baseBranch(p.path));
+  const batch = openBatch(p);
+  const tip = batch ? await rev(p.path, `refs/heads/${batch.branch}`) : "";
+  if (!batch || !tip) return worktree(p, t);
+  const ws = await worktree(p, t, { base: batch.base, tip });
+  return ws.base === batch.base ? absorb(ws, tip) : ws;
+}
+
+/** ชนให้ abort แล้วทำต่อจากเดิม ไปแก้ตอนรวม ของที่ค้างอยู่ใน worktree ห้ามแตะ */
+async function absorb(ws: Workspace, tip: string): Promise<Workspace> {
+  const { dir, branch } = ws;
+  if ((await run(dir, ["git", "branch", "--show-current"])) !== branch || (await merging(dir)) || (await run(dir, ["git", "status", "--porcelain"]))) return ws;
+  if (!(await ancestor(dir, tip, "HEAD"))) {
+    try {
+      await run(dir, ["git", "merge", "--ff", "-m", `รวมงานที่เสร็จแล้วเข้า ${branch}`, tip]);
+    } catch {
+      await run(dir, ["git", "merge", "--abort"]).catch(() => {});
+      return ws;
+    }
+  }
+  return { ...ws, from: tip };
+}
+
+/** เปิด worktree ของการ์ดโดยไม่รวมอะไรเพิ่ม start คือจุดเริ่มของ branch ใหม่ */
+export async function worktree(p: Project, t: Task, start?: { base: string; tip: string }): Promise<Workspace> {
+  const base = t.ws?.base ?? start?.base ?? (await baseBranch(p.path));
   if (!base) throw new Error("หา branch หลักไม่เจอ (HEAD แบบ detached)");
   const branch = `stili/${t.id}`;
   const dir = join(stiliDir(p), "worktrees", t.id);
-  await run(p.path, ["git", "fetch", "origin", base]).catch(() => {});
-  const from = t.ws?.from ?? (await run(p.path, ["git", "rev-parse", "--verify", `origin/${base}`])
-    .catch(() => run(p.path, ["git", "rev-parse", "--verify", base])));
+  const main = await fetchBase(p.path, base).catch((e) => { if (t.ws?.from) return ""; throw e; });
+  const exists = !!(await rev(p.path, `refs/heads/${branch}`));
+  const from = t.ws?.from ?? (exists ? main : start?.tip ?? main);
   if (!existsSync(dir)) {
-    const exists = await run(p.path, ["git", "rev-parse", "--verify", branch]).then(() => true, () => false);
+    // โฟลเดอร์ถูกลบไปแต่ git ยังจำไว้ จะ add ซ้ำไม่ได้
+    await run(p.path, ["git", "worktree", "remove", "--force", dir]).catch(() => {});
     await run(p.path, ["git", "worktree", "add", dir, ...(exists ? [branch] : ["-b", branch, from])]);
     await copyEnv(p.path, dir);
   }
@@ -48,8 +83,10 @@ async function scrub(ws: Workspace) {
   const pushed = await run(ws.dir, ["git", "rev-parse", "--verify", "-q", `origin/${ws.branch}`]).catch(() => "");
   // commit ของ branch หลักที่รวมเข้ามาไม่ใช่ของงานนี้ ห้ามเขียนใหม่
   const base = await run(ws.dir, ["git", "rev-parse", "--verify", "-q", `origin/${ws.base}`]).catch(() => "");
-  const local = await run(ws.dir, ["git", "rev-parse", "--verify", "-q", `refs/heads/${ws.base}`]).catch(() => "");
-  const range = [`${ws.from}..${ws.branch}`, ...[pushed, base, local].filter(Boolean).map((r) => `^${r}`)];
+  const local = await rev(ws.dir, `refs/heads/${ws.base}`);
+  // branch รวมทุกรอบ รวมรอบที่จบไปแล้ว
+  const batches = (await run(ws.dir, ["git", "for-each-ref", "--format=%(objectname)", "refs/heads/stili/batch-*", "refs/remotes/origin/stili/batch-*"])).split("\n");
+  const range = [`${ws.from}..${ws.branch}`, ...[pushed, base, local, ...batches].filter(Boolean).map((r) => `^${r}`)];
   const messages = await run(ws.dir, ["git", "log", "--format=%B", ...range]);
   if (unsigned(messages) === messages.trim()) return;
   await run(ws.dir, ["env", "FILTER_BRANCH_SQUELCH_WARNING=1", "git", "filter-branch", "-f", "--msg-filter", `grep -viE '${SIGNATURE}' || true`, "--", ...range]);

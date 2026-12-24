@@ -25,14 +25,18 @@
     <span id="path" class="m"></span>
   </div>
   <span class="sp"></span>
+  <input id="search" type="search" placeholder="ค้นหาการ์ด  /" aria-label="ค้นหาการ์ด" autocomplete="off">
   <label id="autoPickRow" class="m" hidden><input type="checkbox" id="autoPick"> AI หยิบจาก Backlog เอง</label>
+  <label id="batchingRow" class="m" hidden><input type="checkbox" id="batching"> รวมงานเป็น PR เดียว</label>
   <label id="keepUpRow" class="m" hidden><input type="checkbox" id="keepUp"> ตามแก้ PR ให้เข้ากับ main</label>
+  <button id="keys" type="button" title="ปุ่มลัด (?)" aria-label="ปุ่มลัด">?</button>
   <button id="addTask" class="pri" title="กด C">+ งานใหม่</button>
 </header>
 <div id="error" role="alert" hidden></div>
 
 <main id="tasks">
   <div id="main">
+    <div id="batch" hidden></div>
     <div id="terms" hidden></div>
     <div id="board"></div>
     <form id="composer">
@@ -143,6 +147,7 @@
   </form>
   <datalist id="models"><option value="opus"></option><option value="sonnet"></option><option value="haiku"></option></datalist>
 </dialog>
+<dialog id="pickDialog" aria-labelledby="pickTitle"><h2 id="pickTitle"></h2><div id="pickList"></div></dialog>
 <input type="file" id="picker" multiple hidden>
 <script src="/app.js"></script>
 </body>

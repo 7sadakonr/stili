@@ -1,6 +1,7 @@
 // งานที่ AI จัดทีมเอง: Advisor แบ่งงาน → worker ทำใน worktree ของตัวเอง → ตรวจ → รวม → PR
 import { existsSync } from "node:fs";
 import { openCard, openFound } from "./cards";
+import { settleCard } from "./batch";
 import * as git from "./git";
 import { blockedCommand } from "./guard";
 import { RateLimited } from "./agent";
@@ -323,6 +324,15 @@ export class Flow extends Run {
 
   private async ship(v: Done) {
     if (this.task.place === "folder") return this.finish("done");
+    const body = [
+      `## ทำอะไร\n${v.summary}`,
+      `## ผลตรวจ (stili รันเอง)\n${(this.task.results ?? []).map((r) => `- ${r}`).join("\n") || "- ไม่มีคำสั่งตรวจในโปรเจกต์นี้"}`,
+      `## ความเสี่ยงและการย้อน\n${v.risk ?? "ไม่ได้ระบุ"}\n\nย้อนได้ด้วยการ revert PR นี้`,
+    ].join("\n\n");
+    if (store.batching(this.project) && !this.task.prUrl) {
+      const patch = await settleCard(this.project, this.task, this.ws!, v.title, body);
+      return this.finish(patch.status!, patch);
+    }
     const changed = await git.commit(this.ws!, v.title, v.summary);
     if (!changed) {
       return this.finish("done", { reason: NOTHING });
@@ -331,11 +341,6 @@ export class Flow extends Run {
       this.note("โปรเจกต์ไม่มี remote จึงไม่เปิด PR");
       return this.finish("done");
     }
-    const body = [
-      `## ทำอะไร\n${v.summary}`,
-      `## ผลตรวจ (stili รันเอง)\n${(this.task.results ?? []).map((r) => `- ${r}`).join("\n") || "- ไม่มีคำสั่งตรวจในโปรเจกต์นี้"}`,
-      `## ความเสี่ยงและการย้อน\n${v.risk ?? "ไม่ได้ระบุ"}\n\nย้อนได้ด้วยการ revert PR นี้`,
-    ].join("\n\n");
     const url = await this.deps.openPr(this.ws!, this.task, v.title, body);
     this.finish("pr", { prUrl: url });
   }

@@ -93,11 +93,32 @@ export interface Task {
   seenBy?: string;
   /** คำขอสิทธิ์ที่ Permission agent หรือคุณตัดสินแล้ว */
   permissions?: Permit[];
+  /** รอเข้า branch รวม: หัวข้อและเนื้อที่จะใส่ใน PR รวม */
+  handoff?: { title: string; body: string };
+  /** เข้า branch รวมของรอบไหนแล้ว commit คือยอด branch ของการ์ดตอนรวม */
+  batched?: { id: string; commit: string };
+  /** จบโดยไม่มีอะไรเปลี่ยน */
+  unchanged?: boolean;
+  /** ถูกส่งกลับมาแก้ตอนเข้า branch รวมกี่ครั้ง */
+  batchFixes?: number;
+}
+/** รอบที่เปิดอยู่: การ์ดที่ผ่านตรวจเข้า branch นี้ แล้วจบด้วย PR เดียว */
+export interface Batch {
+  id: string; branch: string; base: string; prUrl?: string; error?: string;
+  /** sha ล่าสุดที่ push แล้ว */
+  pushed?: string;
+  /** การ์ดแก้เมื่อ branch หลักชนกับ branch รวม */
+  fix?: { task: string; base: string };
 }
 export interface Permit { id: string; at: number; agent: string; tool: string; what: string; behavior: "allow" | "deny" | "ask"; by: "rule" | "ai" | "you"; reason: string }
 export interface Project { id: string; name: string; path: string; git?: boolean; autoPick?: boolean;
   /** ตามแก้ PR ให้เข้ากับ branch หลัก ค่าเริ่มต้นเปิด */
-  keepUp?: boolean }
+  keepUp?: boolean;
+  /** รวมการ์ดที่เสร็จเข้า branch เดียว ค่าเริ่มต้นเปิด */
+  batching?: boolean;
+  batch?: Batch;
+  /** commit ของรอบที่ PR ถูกปิดโดยไม่ merge */
+  rejected?: { task: string; commit: string }[] }
 export interface Config {
   maxTasks: number; compact: number; summarizerModel: string;
   claudeConfigDir?: string;
@@ -109,6 +130,8 @@ export interface Config {
   teamSize: number;
   /** "tabs": งานของทีม AI ไปที่แท็บ `stili work` เท่านั้น ไม่รันเบื้องหลังเอง */
   run: "auto" | "tabs";
+  /** ค่าเริ่มต้นของโปรเจกต์ที่ไม่ได้ตั้งเอง: รวมการ์ดเป็น PR เดียว */
+  batching: boolean;
   /** model ของ Permission agent */
   permissionModel: string;
   /** เปิด claude ใน terminal แล้วเปิด server และเพิ่มโปรเจกต์ให้เอง */
@@ -137,7 +160,7 @@ export function writeJson(file: string, value: unknown) {
   renameSync(tmp, file);
 }
 
-const DEFAULTS: Config = { maxTasks: 4, compact: 400_000, summarizerModel: "haiku", advisorModel: "opus", workerModel: "sonnet", reviewerModel: "sonnet", teamSize: 3, permissionModel: "haiku", run: "auto", configDirs: [""], autoStart: true };
+const DEFAULTS: Config = { maxTasks: 4, compact: 400_000, summarizerModel: "haiku", advisorModel: "opus", workerModel: "sonnet", reviewerModel: "sonnet", teamSize: 3, permissionModel: "haiku", run: "auto", batching: true, configDirs: [""], autoStart: true };
 export function config(): Config {
   return { ...DEFAULTS, ...readJson<Partial<Config>>(join(home(), "config.json"), {}) };
 }
@@ -175,6 +198,17 @@ export const newId = () => Date.now().toString(36) + Math.random().toString(36).
 export const projects = () => readJson<Project[]>(join(home(), "projects.json"), []);
 export const setAutoPick = (pid: string, autoPick: boolean) => setProject(pid, { autoPick });
 export const setKeepUp = (pid: string, keepUp: boolean) => setProject(pid, { keepUp });
+export const setBatching = (pid: string, batching: boolean) => setProject(pid, { batching });
+/** ไม่ส่ง batch คือจบรอบ */
+export const setBatch = (pid: string, batch?: Batch) => setProject(pid, { batch });
+export const addRejected = (pid: string, list: NonNullable<Project["rejected"]>) =>
+  setProject(pid, { rejected: [...(project(pid)?.rejected ?? []), ...list].slice(-50) });
+export const batching = (p: Project) => p.git !== false && (p.batching ?? config().batching);
+/** รอบที่เปิดอยู่ อ่านจากไฟล์เสมอ เพราะ object ที่ผู้เรียกถือไว้อาจเก่า */
+export function openBatch(p: Project): Batch | undefined {
+  const now = project(p.id) ?? p;
+  return batching(now) ? now.batch : undefined;
+}
 function setProject(pid: string, patch: Partial<Project>) {
   writeJson(join(home(), "projects.json"), projects().map((p) => (p.id === pid ? { ...p, ...patch } : p)));
 }
