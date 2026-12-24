@@ -3,6 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 export const sh = (cwd: string, ...cmd: string[]) => {
+  // cwd ว่างจะกลายเป็นโฟลเดอร์ของ repo จริงที่รันเทสต์อยู่ เคยมี commit หลุดเข้าไปแบบนั้น
+  if (!cwd) throw new Error("sh: ไม่ได้ระบุโฟลเดอร์");
   const r = Bun.spawnSync(cmd, { cwd });
   if (!r.success) throw new Error(r.stderr.toString());
   return r.stdout.toString().trim();
