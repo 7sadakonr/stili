@@ -58,3 +58,17 @@ test("a command writing to /dev/stdout never throws: it once took the whole serv
     expect(r.behavior).not.toBe("deny");
   }
 });
+
+test("allowAll never asks, but hard rules, MCP tools and questions stay", async () => {
+  const { assess } = await import("../src/permission");
+  const store = await import("../src/store");
+  const { repo } = sandbox();
+  store.saveConfig({ allowAll: true });
+  const ctx = { root: repo, canEdit: true, place: "worktree" as const, uploads: repo };
+  const judge = async () => { throw new Error("ต้องไม่เรียก AI"); };
+  const ask = async (tool: string, input: any) => (await assess({ tool, input, ctx, title: "t", agent: "a" }, judge)).behavior;
+  expect(await ask("Bash", { command: `curl https://example.com # ${"x".repeat(8000)}` })).toBe("allow");
+  expect(await ask("Bash", { command: "rm -rf /" })).toBe("deny");
+  expect(await ask("mcp__x__send", {})).toBe("ask");
+  expect(await ask("AskUserQuestion", {})).toBe("ask");
+});
