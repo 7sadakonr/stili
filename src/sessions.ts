@@ -87,7 +87,8 @@ export class Terminals {
     try {
       const skip = this.o.exclude();
       const next: typeof this.listed = new Map();
-      for (const configDir of store.config().configDirs) {
+      const only = store.account();
+      for (const configDir of only === undefined ? store.config().configDirs : [only]) {
         // อ่านไม่สำเร็จ ให้ถือรายการเดิม ไม่ใช่ถือว่าทุก session ปิดไปแล้ว
         const rows = await (this.o.list ?? claudeAgents)(configDir)
           .catch(() => [...this.listed.values()].filter((s) => s.configDir === configDir));

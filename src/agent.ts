@@ -1,5 +1,4 @@
-import { homedir } from "node:os";
-import { config } from "./store";
+import { account, config } from "./store";
 
 export interface ToolRequest { tool: string; input: any }
 export type ToolReply = { behavior: "allow"; updatedInput: any } | { behavior: "deny"; message: string };
@@ -27,7 +26,7 @@ export interface AgentLike {
 }
 
 // ตัดตัวแปรของ session แม่ออก แต่คง CLAUDE_CONFIG_DIR ไว้เพื่อใช้ login เดิม
-// ถ้าตั้ง claudeConfigDir ใน config.json จะใช้ค่านั้นแทน
+// ถ้าตั้ง claudeConfigDir ใน config.json จะใช้บัญชีนั้นแทน
 export function childEnv(): Record<string, string> {
   const env = Object.fromEntries(
     Object.entries(process.env).filter(
@@ -35,8 +34,10 @@ export function childEnv(): Record<string, string> {
     ),
   ) as Record<string, string>;
   env.STILI_AGENT = "1"; // hook ของ plugin stili จะไม่ทำงานซ้อนกับ agent ของ stili เอง
-  const dir = config().claudeConfigDir;
-  if (dir) env.CLAUDE_CONFIG_DIR = dir.replace(/^~(?=\/|$)/, homedir());
+  const dir = account();
+  // ชี้ ~/.claude ตรง ๆ ทำให้ claude หา login ไม่เจอ บัญชีธรรมดาจึงต้องไม่ตั้งตัวแปรนี้
+  if (dir === "") delete env.CLAUDE_CONFIG_DIR;
+  else if (dir) env.CLAUDE_CONFIG_DIR = dir;
   return env;
 }
 

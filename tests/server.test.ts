@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
-import type { AgentOptions } from "../src/agent";
+import { childEnv, type AgentOptions } from "../src/agent";
 import { createServer } from "../src/server";
 import * as store from "../src/store";
 import { sandbox, sh } from "./fixtures";
@@ -550,5 +550,36 @@ test("typed work is not judged by the Permission agent, and a subagent report is
     expect(t.task().body).toBe(before);
   } finally {
     t.s.stop();
+  }
+});
+
+test("locked to the normal account: other accounts are invisible and agents ignore their config dir", async () => {
+  sandbox();
+  store.saveConfig({ claudeConfigDir: "default", configDirs: ["", "/other"] });
+  const listed: string[] = [];
+  const { s, base, post, state } = start({ list: async (dir: string) => (listed.push(dir), []) });
+  const hook = async (config_dir: string, session_id: string) =>
+    ((await (await post("/api/hook", { hook_event_name: "SessionStart", session_id, cwd: "/tmp/x", config_dir })).json()) as any).output;
+  const watch = new AbortController();
+  const before = process.env.CLAUDE_CONFIG_DIR;
+  try {
+    process.env.CLAUDE_CONFIG_DIR = "/other";
+    expect(childEnv().CLAUDE_CONFIG_DIR).toBeUndefined();
+    await hook("/other", "second");
+    expect(await (await post("/api/wake", { session_id: "second", cwd: "/tmp/x", config_dir: "/other" })).json()).toEqual({ message: null, done: true });
+    await fetch(`${base}/api/stream`, { headers: { authorization: "Bearer secret" }, signal: watch.signal });
+    await until(() => listed.length > 0);
+    expect(new Set(listed)).toEqual(new Set([""]));
+    expect((await state()).terminals.sessions).toEqual([]);
+    expect([store.ownAccount("~/.claude"), store.ownAccount("/other")]).toEqual([true, false]);
+    // ไม่ล็อกยังเหมือนเดิม
+    store.saveConfig({ claudeConfigDir: undefined });
+    expect(childEnv().CLAUDE_CONFIG_DIR).toBe("/other");
+    expect(store.ownAccount("/other")).toBe(true);
+  } finally {
+    if (before === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = before;
+    watch.abort();
+    s.stop();
   }
 });

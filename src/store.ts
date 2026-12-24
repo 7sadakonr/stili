@@ -146,6 +146,18 @@ export function rememberConfigDir(dir: string) {
   if (!all.includes(dir)) saveConfig({ configDirs: [...all, dir] });
 }
 
+/** ~/x เป็นที่เดียวกับ /Users/…/x และ ~/.claude คือค่าเริ่มต้น ("") */
+const accountDir = (dir: string) => {
+  const full = dir === "default" || !dir ? "" : dir.replace(/^~(?=\/|$)/, homedir()).replace(/\/+$/, "");
+  return full === join(homedir(), ".claude") ? "" : full;
+};
+/** config dir เดียวที่ stili ใช้เมื่อตั้ง claudeConfigDir ("" คือบัญชีธรรมดา) ไม่ตั้ง = undefined ใช้ทุกบัญชี */
+export function account(): string | undefined {
+  const set = config().claudeConfigDir;
+  return set ? accountDir(set) : undefined;
+}
+export const ownAccount = (dir: string) => account() === undefined || accountDir(dir) === account();
+
 export const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 
 export const projects = () => readJson<Project[]>(join(home(), "projects.json"), []);

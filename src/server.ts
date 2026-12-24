@@ -553,10 +553,13 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
 
   async function api(path: string, body: any, signal: AbortSignal): Promise<Response> {
     if (path === "/api/hook") {
+      // บัญชีอื่นไม่เกี่ยวกับบอร์ด ตอบว่างเพื่อให้ terminal ทำงานต่อตามปกติ
+      if (!store.ownAccount(String(body.config_dir ?? ""))) return json({ output: null });
       if (typeof body.config_dir === "string") store.rememberConfigDir(body.config_dir);
       return json({ output: await terminals.hook(body, signal, clients.size > 0) });
     }
     if (path === "/api/wake") {
+      if (!store.ownAccount(String(body.config_dir ?? ""))) return json({ message: null, done: true });
       if (typeof body.config_dir === "string") store.rememberConfigDir(body.config_dir);
       const sid = String(body.session_id ?? "");
       if (!sid) return json({ message: null, done: true });

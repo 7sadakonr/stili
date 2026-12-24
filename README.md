@@ -176,7 +176,7 @@ session ที่เชื่อมแล้ว (โหลด plugin นี้�
 { "maxTasks": 4, "compact": 400000, "autoStart": true, "advisorModel": "opus", "reviewerModel": "sonnet", "teamSize": 3, "summarizerModel": "haiku", "claudeConfigDir": "~/.claude-2" }
 ```
 
-`claudeConfigDir` กำหนดบัญชีที่ agent ของ stili ใช้ ถ้าไม่ตั้งจะใช้ `CLAUDE_CONFIG_DIR` ของเทอร์มินัลที่เปิด server ส่วนทีมเก็บที่ `~/.stili/teams.json`
+`claudeConfigDir` ล็อก stili ไว้ที่บัญชีเดียว: `"default"` คือ claude ธรรมดา (`~/.claude`) หรือใส่ path ของบัญชีอื่น เมื่อตั้งแล้ว agent ใช้บัญชีนั้น บอร์ดเห็นและส่งงานเข้าเฉพาะ terminal ของบัญชีนั้น และ hook จากบัญชีอื่นถูกเมิน ถ้าไม่ตั้ง agent ใช้ `CLAUDE_CONFIG_DIR` ของเทอร์มินัลที่เปิด server และบอร์ดเห็นทุกบัญชี ส่วนทีมเก็บที่ `~/.stili/teams.json`
 
 ## สิทธิ์และความเสี่ยง
 

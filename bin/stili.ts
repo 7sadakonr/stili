@@ -43,7 +43,7 @@ async function hook() {
   const i = JSON.parse(await Bun.stdin.text());
   let info = store.readJson<Info | null>(serverFile(), null);
   const used = i.tool_calls?.at(-1);
-  const starting = i.hook_event_name === "SessionStart" && store.config().autoStart;
+  const starting = i.hook_event_name === "SessionStart" && store.config().autoStart && store.ownAccount(process.env.CLAUDE_CONFIG_DIR ?? "");
   if (starting) {
     store.rememberConfigDir(process.env.CLAUDE_CONFIG_DIR ?? "");
     try { if (i.cwd) store.addRepo(i.cwd); } catch {}
