@@ -55,7 +55,12 @@ const mark = (t) => (t.status === "queued" && t.waitUntil ? `รอ limit ถึ
 /** ลิงก์ที่มาจาก server รับเฉพาะ https */
 const link = (url, label) => (url?.startsWith("https://") ? h("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, label) : null);
 const projectName = (id) => S.projects.find((p) => p.id === id)?.name ?? "";
-const visible = () => S.tasks.filter((t) => !project || t.projectId === project);
+const inProject = () => S.tasks.filter((t) => !project || t.projectId === project);
+/** การ์ดบนบอร์ดหลังกรองด้วยช่องค้นหา */
+const visible = () => {
+  const q = $("search").value.trim().toLowerCase();
+  return inProject().filter((t) => !q || `${t.key} ${t.title} ${t.body ?? ""}`.toLowerCase().includes(q));
+};
 const sessionOf = (t) => S.terminals.sessions.find((s) => s.sessionId === t.session);
 const sessionName = (s) => s.name || s.cwd.split("/").filter(Boolean).pop() || s.sessionId.slice(0, 8);
 /** คำถามที่ค้างของงาน ทั้งจากทีมของ stili และจาก claude ใน terminal */
@@ -220,7 +225,7 @@ function card(t) {
   const calm = ["pr", "done", "queued", "backlog"].includes(t.status) && !asks;
   const term = t.session ? sessionOf(t) : null;
   const el = h("button", { className: `card${t.id === selected ? " sel" : ""}`, onclick: () => open(t.id), draggable: true },
-    h("span", { className: "line" }, h("span", { className: "m" }, t.key), priorityTag(t)),
+    h("span", { className: "line" }, h("span", { className: "m" }, t.key), (t.priority ?? 3) === 3 ? null : priorityTag(t)),
     h("span", { className: "title" }, t.title),
     ...(t.session && t.orchestrated ? tree(t) : []),
     ...(t.session && !t.orchestrated ? steps.map((s) => subRow({ ...s, activity: term?.agents.find((a) => a.id === s.id)?.activity })) : []),
@@ -299,8 +304,11 @@ function renderBoard() {
     const live = liveSessions().filter((s) => sessionColumn(s) === c.id);
     const scroll = c.cards.scrollTop;
     c.count.textContent = String(mine.length + live.length);
+    // คอลัมน์ว่างแคบลง ยังลากการ์ดมาวางได้ Backlog ต้องกว้างเพราะมีช่องพิมพ์
+    c.el.classList.toggle("empty", c.id !== "backlog" && !mine.length && !live.length);
     c.cards.replaceChildren(...[...live.map(liveCard), ...mine.map(card),
-      !mine.length && c.id === "todo" && !list.length ? h("p", { className: "m" }, "พิมพ์งานในช่องล่าง แล้ว AI จะหยิบไปทำ") : null].filter(Boolean));
+      !mine.length && c.id === "backlog" && !list.length && $("search").value ? h("p", { className: "m" }, "ไม่พบการ์ด กด Esc เพื่อล้างคำค้น") : null,
+      !mine.length && c.id === "todo" && !list.length && !$("search").value ? h("p", { className: "m" }, "พิมพ์งานในช่องล่าง แล้ว AI จะหยิบไปทำ") : null].filter(Boolean));
     c.cards.scrollTop = scroll;
   }
   if (focused) document.querySelector(`#board .cards [data-id="${focused}"]`)?.focus();
@@ -732,11 +740,59 @@ function show(next) {
 $("tabTasks").onclick = () => show("tasks");
 $("tabTerm").onclick = () => show("terminals");
 $("closePanel").onclick = () => open(null);
+/* ---------- ปุ่มลัดแบบ Linear ---------- */
+
+/** รายการให้เลือกด้วยเลขหรือคลิก ใช้ทั้งเปลี่ยนสถานะ ความสำคัญ และดูปุ่มลัด */
+function keyMenu(title, rows) {
+  $("pickTitle").textContent = title;
+  $("pickList").replaceChildren(...rows.map(([key, label, run]) => h("button", { type: "button", className: "pick", onclick: () => { $("pickDialog").close(); run?.(); } },
+    h("kbd", {}, key), label)));
+  $("pickDialog").showModal();
+}
+$("pickDialog").onkeydown = (e) => {
+  const hit = [...$("pickList").children].find((b) => b.firstChild.textContent === e.key);
+  if (hit) { e.preventDefault(); e.stopPropagation(); hit.click(); }
+};
+const showKeys = () => keyMenu("ปุ่มลัด", [["C", "งานใหม่"], ["/", "ค้นหาการ์ด"], ["J K", "การ์ดถัดไป / ก่อนหน้า (หรือลูกศรขึ้นลง)"], ["H L", "คอลัมน์ซ้าย / ขวา"],
+  ["Enter", "เปิดการ์ด"], ["S", "เปลี่ยนสถานะการ์ดที่เลือก"], ["P", "เปลี่ยนความสำคัญ"], ["Esc", "ปิดแผง หรือล้างคำค้น"]]);
+$("keys").onclick = showKeys;
+$("search").oninput = () => schedule();
+$("search").onkeydown = (e) => {
+  if (e.key === "Escape") { e.preventDefault(); $("search").value = ""; $("search").blur(); schedule(); }
+  if (e.key === "Enter") { e.preventDefault(); document.querySelector("#board .cards .card")?.focus(); }
+};
+
+/** ย้าย focus ไปการ์ดข้างเคียง ข้ามคอลัมน์ที่ไม่มีการ์ด */
+function step(down, right) {
+  const lists = columns.map((c) => [...c.cards.querySelectorAll(".card")]);
+  const col = lists.findIndex((l) => l.includes(document.activeElement));
+  if (col < 0) return lists.find((l) => l.length)?.[0]?.focus();
+  const row = lists[col].indexOf(document.activeElement);
+  if (down) return lists[col][Math.min(Math.max(row + down, 0), lists[col].length - 1)].focus();
+  for (let i = col + right; i >= 0 && i < lists.length; i += right)
+    if (lists[i].length) return lists[i][Math.min(row, lists[i].length - 1)].focus();
+}
+
+const MOVES = { KeyJ: [1, 0], ArrowDown: [1, 0], KeyK: [-1, 0], ArrowUp: [-1, 0], KeyH: [0, -1], ArrowLeft: [0, -1], KeyL: [0, 1], ArrowRight: [0, 1] };
 document.addEventListener("keydown", (e) => {
   const typing = e.target.closest("input,textarea,select,dialog");
   if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.code === "KeyC") { e.preventDefault(); $("addTask").click(); }
   if (e.key === "Escape" && selected) open(null);
+  if (view !== "tasks") return;
+  // ใช้ e.code ปุ่มลัดจึงทำงานแม้แป้นพิมพ์เป็นภาษาไทย
+  if (e.code === "Slash") { e.preventDefault(); return e.shiftKey ? showKeys() : $("search").focus(); }
+  if (MOVES[e.code]) { e.preventDefault(); return step(...MOVES[e.code]); }
+  const t = S.tasks.find((x) => x.id === (e.target.closest(".card")?.dataset.id ?? selected));
+  if (!t) return;
+  if (e.code === "KeyS") {
+    e.preventDefault();
+    keyMenu(`ย้าย ${t.key} ไป`, COLUMNS.map((c, i) => [String(i + 1), c.name, () => moveCard(t.id, c.drop)]));
+  }
+  if (e.code === "KeyP") {
+    e.preventDefault();
+    keyMenu(`ความสำคัญของ ${t.key}`, Object.entries(PRIORITY).map(([v, name]) => [v, name, () => post("/api/tasks/update", { taskId: t.id, priority: Number(v) })]));
+  }
 });
 $("say").onsubmit = async (e) => {
   e.preventDefault();

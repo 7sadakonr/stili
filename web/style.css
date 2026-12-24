@@ -130,3 +130,10 @@ dialog label.inline{display:inline-flex;gap:6px;align-items:center;margin:0 14px
 dialog label.inline>*{display:inline;width:auto}
 dialog menu{margin-top:10px}
 ol{padding-left:20px;margin:6px 0}
+#search{width:170px}
+.column.empty{flex:0 1 92px}
+.column.empty.over{flex-basis:146px}
+.card:focus-visible{border-color:var(--acc)}
+.pick{display:flex;width:100%;gap:10px;align-items:center;text-align:left;border-color:transparent}
+.pick:hover,.pick:focus-visible{background:var(--bg)}
+kbd{min-width:44px;font:12px ui-monospace,monospace;color:var(--mute);border:1px solid var(--line);border-radius:4px;padding:0 6px;text-align:center}
