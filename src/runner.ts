@@ -25,6 +25,21 @@ const CHECK_TIMEOUT_MS = 10 * 60_000;
 export const CONTINUE = "งานถูกพักไป (ติด limit หรือถูกหยุด) ตอนนี้ทำต่อได้ ทำงานต่อจากที่ค้างไว้";
 export const SHUTDOWN = "server ปิด";
 
+export async function runShell(command: string, dir: string, id: string, running?: Set<ReturnType<typeof Bun.spawn>>): Promise<{ ok: boolean; output: string }> {
+  const file = join(tmpdir(), `stili-check-${id}.log`);
+  const out = Bun.file(file);
+  await Bun.write(out, "");
+  const p = Bun.spawn(["sh", "-c", `{ ${command}\n} 2>&1`], {
+    cwd: dir, env: childEnv(), stdin: "ignore", stdout: out, stderr: "ignore", timeout: CHECK_TIMEOUT_MS,
+  });
+  running?.add(p);
+  const code = await p.exited;
+  running?.delete(p);
+  const output = readFileSync(file, "utf8").slice(-2000);
+  rmSync(file, { force: true });
+  return { ok: code === 0, output };
+}
+
 export interface Work { target: Member; first: string; said?: string; resumed: boolean; solo: boolean }
 
 /** รันงานหนึ่งงาน: หัวหน้าทีมตัดสิน server ส่งงานให้ลูกทีมพร้อมกัน จบตามที่ทีมตั้งไว้ */
@@ -176,19 +191,9 @@ export class Run {
 
   /** รันคำสั่งตรวจเอง ไม่เชื่อรายงานของ agent */
   protected async runCheck(command: string, dir = this.ws!.dir): Promise<{ ok: boolean; output: string }> {
-    const file = join(tmpdir(), `stili-check-${this.task.id}-${++this.seq}.log`);
-    const out = Bun.file(file);
-    await Bun.write(out, "");
-    const p = Bun.spawn(["sh", "-c", `{ ${command}\n} 2>&1`], {
-      cwd: dir, env: childEnv(), stdin: "ignore", stdout: out, stderr: "ignore", timeout: CHECK_TIMEOUT_MS,
-    });
-    this.checking.add(p);
-    const code = await p.exited;
-    this.checking.delete(p);
-    const output = readFileSync(file, "utf8").slice(-2000);
-    rmSync(file, { force: true });
+    const result = await runShell(command, dir, `${this.task.id}-${++this.seq}`, this.checking);
     if (this.stopped) throw new Error(this.stopped);
-    return { ok: code === 0, output };
+    return result;
   }
 
   /** คืนข้อความบอกว่าไม่ผ่านเพราะอะไร หรือ null ถ้าผ่าน */

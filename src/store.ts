@@ -64,8 +64,12 @@ export interface Task {
   /** คนย้ายการ์ดเอง ระบบไม่ย้ายต่อ */
   manual?: boolean;
   /** รออะไรอยู่ใน "รอคุณ" */
-  awaiting?: "plan";
+  awaiting?: "plan" | "cli";
   backlogAt?: number;
+  /** ให้ทีมเบื้องหลังทำ ไม่ส่งเข้า terminal */
+  background?: boolean;
+  /** stili เลือก claude ใน terminal ให้เอง เริ่มใหม่แล้วเลือกใหม่ได้ */
+  routed?: boolean;
 }
 export interface Project { id: string; name: string; path: string; git?: boolean; autoPick?: boolean }
 export interface Config {
@@ -79,6 +83,13 @@ export interface Config {
   autoStart: boolean;
   /** config dir ของ claude ที่เคยใช้ ("" คือค่า default) ใช้หา session ใน terminal */
   configDirs: string[];
+}
+
+/** session ใน terminal ที่ผู้ใช้ปิดไม่ให้รับงานจากบอร์ด */
+export const closedSessions = () => readJson<string[]>(join(home(), "cli-off.json"), []);
+export function setAccepts(sessionId: string, accepts: boolean) {
+  const rest = closedSessions().filter((s) => s !== sessionId);
+  writeJson(join(home(), "cli-off.json"), accepts ? rest : [...rest, sessionId].slice(-100));
 }
 
 export const home = () => process.env.STILI_HOME ?? join(homedir(), ".stili");
@@ -188,7 +199,7 @@ export const findTask = (tid: string) => allTasks().find((t) => t.id === tid);
 export interface NewTask {
   title: string; body?: string; source: Source; team: Team; place?: Place; interview?: boolean;
   auto?: boolean; priority?: number; blockedBy?: string[]; backlog?: boolean; session?: string;
-  mode?: Mode; attachments?: FileRef[]; skills?: FileRef[]; openedBy?: Task["openedBy"];
+  mode?: Mode; attachments?: FileRef[]; skills?: FileRef[]; openedBy?: Task["openedBy"]; background?: boolean;
 }
 export function addTask(p: Project, input: NewTask): Task {
   const title = input.title?.trim();
@@ -202,7 +213,7 @@ export function addTask(p: Project, input: NewTask): Task {
     auto: !!input.auto, session: input.session, priority: priority(input.priority), order: Date.now(), blockedBy: input.blockedBy ?? [],
     num: Math.max(0, ...list.map((x) => x.num!)) + 1,
     mode: input.mode ?? "do", attachments: input.attachments, skills: input.skills, openedBy: input.openedBy,
-    backlogAt: input.backlog ? Date.now() : undefined,
+    backlogAt: input.backlog ? Date.now() : undefined, background: input.background,
   };
   writeJson(tasksFile(p), [...list, t]);
   return t;

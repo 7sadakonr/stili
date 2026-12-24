@@ -5,7 +5,10 @@ import * as store from "./store";
 export interface HookInput {
   hook_event_name: string; session_id: string; cwd?: string; agent_id?: string;
   tool_name?: string; tool_input?: any; last_assistant_message?: string; config_dir?: string; prompt?: string;
+  agent_type?: string; tool?: string; background_tasks?: { type?: string; status?: string }[];
 }
+/** subagent ที่ claude ใน terminal เปิด */
+export interface Sub { id: string; type: string; title: string; status: "doing" | "done"; activity?: string; report?: string }
 export interface Listed { sessionId: string; cwd: string; kind: string; pid?: number; name?: string; status?: string; waitingFor?: string }
 export interface TermMessage { text: string; sent: boolean }
 interface Ask { id: string; sessionId: string; agentId?: string; tool: string; input: any; at: number; resolve: (o: object | null) => void }
@@ -36,13 +39,17 @@ export class Terminals {
   private waiters = new Map<string, (message: string | null) => void>();
   private inbox = new Map<string, TermMessage[]>();
   private asks = new Map<string, Ask>();
+  private subs = new Map<string, Sub[]>();
+  /** ชื่องานของ subagent ที่กำลังจะเริ่ม มาก่อน SubagentStart ตามลำดับ */
+  private titles = new Map<string, string[]>();
   private refreshing = false;
   private seq = 0;
   private last = "";
 
   constructor(private o: {
     changed: () => void; exclude: () => Set<string>; list?: typeof claudeAgents;
-    stopped?: (sessionId: string, lastText: string) => void; ended?: (sessionId: string) => void;
+    stopped?: (sessionId: string, lastText: string, pending: number) => void; ended?: (sessionId: string) => void;
+    subagents?: (sessionId: string, list: Sub[]) => void;
   }) {}
 
   async refresh() {
@@ -81,6 +88,7 @@ export class Terminals {
   }
 
   view() {
+    const off = store.closedSessions();
     const ids = new Set([...this.listed.keys(), ...[...this.asks.values()].map((a) => a.sessionId)]);
     return [...ids].map((sessionId) => {
       const l = this.listed.get(sessionId);
@@ -89,12 +97,39 @@ export class Terminals {
         sessionId, cwd: l?.cwd ?? h?.cwd ?? "", kind: l?.kind ?? "interactive", name: l?.name, status: l?.status,
         waitingFor: l?.waitingFor, hooked: !!h, lastText: h?.lastText, messages: this.inbox.get(sessionId) ?? [],
         linked: this.waiters.has(sessionId), prompt: h?.prompt, working: h?.busy ?? l?.status === "busy",
+        agents: this.subs.get(sessionId) ?? [], accepts: !off.includes(sessionId),
       };
     }).sort((a, b) => a.cwd.localeCompare(b.cwd));
   }
 
   get questions() {
     return [...this.asks.values()].map(({ resolve, at, agentId, ...a }) => a);
+  }
+
+  /** เริ่มงานใหม่ ล้างรายการ subagent ของงานก่อน */
+  reset(sessionId: string) {
+    this.subs.delete(sessionId);
+    this.titles.delete(sessionId);
+  }
+
+  private subagent(sid: string, input: HookInput) {
+    const list = this.subs.get(sid) ?? [];
+    const id = input.agent_id;
+    const found = list.find((a) => a.id === id);
+    const event = input.hook_event_name;
+    if (event === "PreToolUse") {
+      if (input.tool_name === "Agent") this.titles.set(sid, [...(this.titles.get(sid) ?? []), String(input.tool_input?.description ?? "")]);
+      return;
+    }
+    if (!id) return;
+    if (event === "SubagentStart") {
+      if (found) return;
+      const title = this.titles.get(sid)?.shift() || input.agent_type || "subagent";
+      this.subs.set(sid, [...list, { id, type: input.agent_type ?? "", title, status: "doing" as const }].slice(-30));
+    } else if (!found) return; // claude มี agent ภายในที่แจ้งจบโดยไม่เคยแจ้งเริ่ม
+    else if (event === "SubagentStop") Object.assign(found, { status: "done", activity: undefined, report: input.last_assistant_message?.slice(-1500) });
+    else if (input.tool) found.activity = input.tool;
+    this.o.subagents?.(sid, this.subs.get(sid)!);
   }
 
   say(sessionId: string, text: string) {
@@ -173,6 +208,7 @@ export class Terminals {
     this.hooked.delete(sid);
     this.inbox.delete(sid);
     this.listed.delete(sid);
+    this.reset(sid);
     if (known) this.o.ended?.(sid);
   }
 
@@ -205,9 +241,11 @@ export class Terminals {
     const known = this.hooked.get(sid);
     this.hooked.set(sid, {
       ...known, cwd: input.cwd ?? known?.cwd ?? "", since: known?.since ?? Date.now(),
-      lastText: input.last_assistant_message?.slice(0, 4000) ?? known?.lastText,
+      lastText: (input.agent_id ? undefined : input.last_assistant_message?.slice(-4000)) ?? known?.lastText,
     });
-    if (event === "UserPromptSubmit") Object.assign(this.hooked.get(sid)!, { prompt: input.prompt?.slice(0, 500), busy: true, since: Date.now() });
+    this.subagent(sid, input);
+    // การแจ้งว่างานเบื้องหลังเสร็จไม่ใช่สิ่งที่ผู้ใช้พิมพ์
+    if (event === "UserPromptSubmit") Object.assign(this.hooked.get(sid)!, { busy: true, since: Date.now() }, input.prompt?.startsWith("<task-notification") ? {} : { prompt: input.prompt?.slice(0, 500) });
     else if (event === "PostToolBatch" && !input.agent_id) this.busy(sid, true);
     else if (event === "Stop") this.busy(sid, false);
 
@@ -238,7 +276,14 @@ export class Terminals {
       }
     }
     // ยังมีข้อความค้างที่เพิ่งส่งไป แปลว่า session ยังทำต่อ ยังไม่ถือว่าจบ
-    if (event === "Stop" && !input.agent_id && !output) this.o.stopped?.(sid, input.last_assistant_message?.slice(0, 4000) ?? "");
+    if (event === "Stop" && !input.agent_id && !output) {
+      // Stop บอกงานเบื้องหลังมาให้ ถ้าไม่บอกใช้รายการที่นับเอง
+      const pending = input.background_tasks
+        ? input.background_tasks.filter((t) => t.type === "subagent" && t.status === "running").length
+        : (this.subs.get(sid) ?? []).filter((a) => a.status === "doing").length;
+      if (!pending) for (const a of this.subs.get(sid) ?? []) a.status = "done";
+      this.o.stopped?.(sid, input.last_assistant_message?.slice(-6000) ?? "", pending);
+    }
     this.publish();
     return output;
   }

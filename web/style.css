@@ -68,10 +68,13 @@ main{flex:1;display:grid;gap:12px;padding:12px;min-height:0}
 .tag{font-size:11px;color:var(--mute)}
 .tag.p1{color:var(--bad)}.tag.p2{color:var(--warn)}
 .step{font-size:12px}
+#sessions .step,#members .step{display:block}
+#sessions .step .m,#members .step .m{display:inline;margin-left:6px}
 .step .m{display:inline;margin-left:6px}
 #steps ul{list-style:none;margin-bottom:12px}
 #steps .step{font-size:13px;margin-bottom:4px}
 #steps .step .m{display:block;margin:0 0 0 18px}
+#steps .step pre{margin:4px 0 0 18px;white-space:pre-wrap;color:var(--ink)}
 .step.done{color:var(--ok)}.step.doing{color:var(--acc)}.step.failed{color:var(--bad)}
 aside{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;overflow:auto;min-height:0}
 #head{margin-bottom:12px}

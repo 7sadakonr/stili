@@ -278,3 +278,21 @@ test("a rate limit puts the task back in the queue and it resumes with the same 
   expect(store.findTask(task.id)).toMatchObject({ status: "done" });
   expect(store.findTask(task.id)!.waitUntil).toBeUndefined();
 });
+
+test("git.commit drops Claude signatures from commits that are not pushed yet, never from pushed ones", async () => {
+  const { repo } = sandbox();
+  const p = store.addProject(repo);
+  const task = store.addTask(p, { title: "x", body: "", source: "web", team: teams.cliTeam() });
+  const ws = await git.prepare(p, task);
+  const trailer = "Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>";
+  const make = (name: string) => sh(ws.dir, "sh", "-c", `echo ${name} > ${name} && git add -A && git commit -qm ${name} -m '${trailer}'`);
+  make("pushed");
+  sh(ws.dir, "git", "push", "-q", "origin", ws.branch!);
+  const before = sh(ws.dir, "git", "rev-parse", "HEAD");
+  make("local");
+  await git.commit(ws, "เพิ่มไฟล์", `รายละเอียด\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n${trailer}`);
+  expect(sh(ws.dir, "git", "log", "--format=%B", `${before}..HEAD`)).not.toMatch(/claude/i);
+  expect(sh(ws.dir, "git", "log", "-1", "--format=%B", before)).toContain(trailer);
+  expect(sh(ws.dir, "git", "merge-base", "HEAD", before)).toBe(before);
+  expect(git.unsigned("a\nCo-Authored-By: Somchai <s@x.com>")).toContain("Somchai");
+});

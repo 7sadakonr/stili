@@ -35,13 +35,29 @@ export async function prepare(p: Project, t: Task): Promise<Workspace> {
   return { dir, branch, base, from };
 }
 
+const SIGNATURE = "^[[:space:]]*co-authored-by:.*(claude|anthropic\\.com)|generated with \\[?claude code";
+/** ตัดบรรทัดลายเซ็นของ Claude */
+export const unsigned = (text: string) => text.split("\n")
+  .filter((l) => !/^\s*co-authored-by:.*(claude|anthropic\.com)|generated with \[?claude code/i.test(l)).join("\n").trim();
+
+/** เขียนข้อความ commit ที่ยังไม่เคย push ใหม่ให้ไม่มีลายเซ็น ที่ push ไปแล้วไม่แตะ */
+async function scrub(ws: Workspace) {
+  const pushed = await run(ws.dir, ["git", "rev-parse", "--verify", "-q", `origin/${ws.branch}`]).catch(() => "");
+  const range = [`${ws.from}..${ws.branch}`, ...(pushed ? [`^${pushed}`] : [])];
+  const messages = await run(ws.dir, ["git", "log", "--format=%B", ...range]);
+  if (unsigned(messages) === messages.trim()) return;
+  await run(ws.dir, ["env", "FILTER_BRANCH_SQUELCH_WARNING=1", "git", "filter-branch", "-f", "--msg-filter", `grep -viE '${SIGNATURE}' || true`, "--", ...range]);
+  await run(ws.dir, ["git", "update-ref", "-d", `refs/original/refs/heads/${ws.branch}`]).catch(() => {});
+}
+
 /** commit ที่ค้างใน worktree ของงาน คืน true ถ้า branch มี commit ใหม่จากจุดเริ่ม */
 export async function commit(ws: Workspace, title: string, body: string): Promise<boolean> {
   if (!ws.branch?.startsWith("stili/")) throw new Error("commit ได้เฉพาะ branch ของงาน");
   if (await run(ws.dir, ["git", "status", "--porcelain"])) {
     await run(ws.dir, ["git", "add", "-A"]);
-    await run(ws.dir, ["git", "commit", "-m", title, "-m", body || title]);
+    await run(ws.dir, ["git", "commit", "-m", unsigned(title), "-m", unsigned(body || title)]);
   }
+  await scrub(ws);
   return (await run(ws.dir, ["git", "rev-list", "--count", `${ws.from}..HEAD`])) !== "0";
 }
 
@@ -51,7 +67,7 @@ export async function openPr(ws: Workspace, t: Task, title: string, body: string
   if (ws.branch === ws.base) throw new Error(`ไม่ push branch ${ws.branch}`);
   await run(ws.dir, ["git", "push", "-u", "origin", ws.branch!]);
   if (t.prUrl) return t.prUrl; // มี PR แล้ว push ก็อัปเดตให้
-  return run(ws.dir, ["gh", "pr", "create", "--base", ws.base!, "--head", ws.branch!, "--title", title, "--body", body || title]);
+  return run(ws.dir, ["gh", "pr", "create", "--base", ws.base!, "--head", ws.branch!, "--title", unsigned(title), "--body", unsigned(body || title)]);
 }
 
 /** คัดลอกไฟล์ .env ที่ gitignore อยู่เข้า worktree ใหม่ คัดลอกไม่ใช่ link เพื่อไม่ให้ agent แก้ของจริง */

@@ -35,6 +35,7 @@ async function hook() {
   if (process.env.STILI_AGENT || process.env.CLAUDE_CODE_ENTRYPOINT?.startsWith("sdk")) return;
   const i = JSON.parse(await Bun.stdin.text());
   let info = store.readJson<Info | null>(serverFile(), null);
+  const used = i.tool_calls?.at(-1);
   const starting = i.hook_event_name === "SessionStart" && store.config().autoStart;
   if (starting) {
     store.rememberConfigDir(process.env.CLAUDE_CONFIG_DIR ?? "");
@@ -48,7 +49,14 @@ async function hook() {
     // ส่งเฉพาะที่ใช้ ผลของ tool อาจใหญ่มาก
     body: JSON.stringify({
       hook_event_name: i.hook_event_name, session_id: i.session_id, cwd: i.cwd, agent_id: i.agent_id,
-      source: i.source, tool_name: i.tool_name, tool_input: i.tool_input, last_assistant_message: i.last_assistant_message?.slice(0, 4000),
+      source: i.source, tool_name: i.tool_name,
+      // ตอนสร้าง subagent ใช้แค่ชื่องาน
+      tool_input: i.hook_event_name === "PreToolUse" ? { description: i.tool_input?.description } : i.tool_input,
+      // บล็อกสรุปผลอยู่ท้ายคำตอบ จึงเก็บจากท้าย
+      last_assistant_message: i.last_assistant_message?.slice(-6000),
+      agent_type: i.agent_type,
+      background_tasks: i.background_tasks?.map((t: any) => ({ type: t.type, status: t.status })),
+      tool: used && `${used.tool_name} ${used.tool_input?.file_path?.split("/").pop() ?? used.tool_input?.command ?? used.tool_input?.pattern ?? ""}`.slice(0, 80),
       prompt: i.prompt?.slice(0, 500),
       config_dir: process.env.CLAUDE_CONFIG_DIR ?? "",
     }),

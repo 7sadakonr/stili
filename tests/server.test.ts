@@ -243,8 +243,10 @@ test("a task sent to a CLI session wakes it, and its Stop sends the card to revi
     stream.abort();
     await api("/api/tasks", { projectId: p.id, sessionId: "cli1", title: "แก้หัวเว็บ" });
     expect((await first).message).toContain("แก้หัวเว็บ");
-    expect(task()).toMatchObject({ status: "running", session: "cli1", place: "folder" });
-    await hook("Stop", { last_assistant_message: "แก้แล้ว ตรวจด้วย bun test" });
+    expect(task()).toMatchObject({ status: "running", session: "cli1", place: "worktree" });
+    expect(task().ws!.branch).toStartWith("stili/");
+    await hook("Stop", { last_assistant_message: 'แก้แล้ว\n```json\n{"action":"done","title":"แก้หัวเว็บ","summary":"แก้แล้ว ตรวจด้วย bun test"}\n```' });
+    await until(() => task().status === "done");
     expect(task()).toMatchObject({ status: "done", summary: { result: "แก้แล้ว ตรวจด้วย bun test" } });
 
     // คุยต่อจากการ์ด ปลุก session อีกครั้ง
@@ -268,5 +270,93 @@ test("a task sent to a CLI session wakes it, and its Stop sends the card to revi
 
   } finally {
     server.stop();
+  }
+});
+
+const done = (extra = "") => `เสร็จ\n\`\`\`json\n{"action":"done","title":"ปรับตะกร้า","summary":"ทำแล้ว"${extra}}\n\`\`\``;
+
+async function terminal(opts: Partial<Parameters<typeof createServer>[0]> = {}) {
+  const { repo } = sandbox();
+  const p = store.addProject(repo);
+  let open = true;
+  const agent = (_: AgentOptions) => ({ busy: false, ask: () => new Promise<string>(() => {}), say() {}, interrupt() {}, kill() {} });
+  const app = start({ wakeHoldMs: 20_000, list: async () => (open ? [{ sessionId: "cli1", cwd: repo, pid: 1, kind: "interactive", status: "idle" }] : []), ...opts, deps: { agent, ...opts.deps } });
+  const hook = (hook_event_name: string, extra: object = {}) => app.post("/api/hook", { hook_event_name, session_id: "cli1", cwd: repo, ...extra });
+  const wake = async () => (await (await app.post("/api/wake", { session_id: "cli1", cwd: repo })).json()) as any;
+  // หน้าเว็บที่เปิดอยู่ทำให้ server อ่านรายชื่อ session
+  const link = async () => {
+    const watch = new AbortController();
+    await fetch(`${app.base}/api/stream`, { headers: { authorization: "Bearer secret" }, signal: watch.signal });
+    const woken = wake();
+    await until(async () => (await app.state()).terminals.sessions[0]?.linked);
+    watch.abort();
+    return { woken };
+  };
+  const add = (body: object = {}) => app.post("/api/tasks", { projectId: p.id, title: "ตะกร้า", ...body });
+  const task = () => store.allTasks().at(-1)!;
+  return { ...app, repo, p, hook, wake, link, add, task, close: () => { open = false; } };
+}
+
+test("a new task goes to an idle CLI, waits for its subagents, checks, then opens a PR", async () => {
+  const bodies: string[] = [];
+  const t = await terminal({ deps: { openPr: async (_ws, _t, title, body) => { bodies.push(`${title}\n${body}`); return "https://pr/1"; } } });
+  try {
+    const { woken } = await t.link();
+    await t.add();
+    const message = (await woken).message as string;
+    expect(message).toContain("Orchestrator");
+    expect(message).toContain(t.task().ws!.dir);
+    expect(t.task()).toMatchObject({ status: "running", session: "cli1", routed: true });
+    expect(t.task().team.name).toBe("AI จัดทีม");
+
+    await t.hook("PreToolUse", { tool_name: "Agent", tool_input: { description: "ลูกทีม 1: API" } });
+    await t.hook("SubagentStart", { agent_id: "a1", agent_type: "general-purpose" });
+    await t.hook("PostToolBatch", { agent_id: "a1", tool: "Edit cart.ts" });
+    expect((await t.state()).terminals.sessions[0].agents).toMatchObject([{ title: "ลูกทีม 1: API", activity: "Edit cart.ts", status: "doing" }]);
+    // จบรอบทั้งที่ subagent ยังทำอยู่ ยังไม่ถือว่าเสร็จ
+    await t.hook("Stop", { last_assistant_message: "รอลูกทีม", background_tasks: [{ type: "subagent", status: "running" }] });
+    expect(t.task().status).toBe("running");
+    await t.hook("SubagentStop", { agent_id: "a1", agent_type: "general-purpose", last_assistant_message: "ทำ API แล้ว" });
+    await t.hook("SubagentStop", { agent_id: "internal", agent_type: "" });
+    expect(t.task().steps).toMatchObject([{ title: "ลูกทีม 1: API", status: "done", report: "ทำ API แล้ว" }]);
+
+    // คำสั่งตรวจไม่ผ่าน ส่งกลับ terminal เดิม
+    const again = t.wake();
+    await t.hook("Stop", { last_assistant_message: done(',"checks":["test -f fixed.txt"]'), background_tasks: [] });
+    expect((await again).message).toContain("test -f fixed.txt");
+    expect(t.task()).toMatchObject({ status: "running", round: 1 });
+
+    const dir = t.task().ws!.dir;
+    sh(dir, "sh", "-c", "echo ok > fixed.txt && git add -A && git commit -qm 'fix' -m 'Co-Authored-By: Claude <noreply@anthropic.com>'");
+    await t.hook("Stop", { last_assistant_message: done(',"checks":["test -f fixed.txt"],"found":[{"title":"บั๊กอื่น","body":"x"}]'), background_tasks: [] });
+    await until(() => store.findTask(t.task().id) !== undefined && store.allTasks().some((x) => x.status === "pr"));
+    const card = store.allTasks().find((x) => x.status === "pr")!;
+    expect(card.prUrl).toBe("https://pr/1");
+    expect(bodies[0]).toContain("test -f fixed.txt");
+    expect(store.allTasks().map((x) => x.title)).toContain("บั๊กอื่น");
+  } finally {
+    t.s.stop();
+  }
+});
+
+test("tasks stay in the background when the CLI is switched off, and closing it mid-task stops the card", async () => {
+  const t = await terminal();
+  try {
+    await t.link();
+    await t.post("/api/term/accept", { sessionId: "cli1", accepts: false });
+    await t.add();
+    await until(() => t.task().status === "running");
+    expect(t.task().session).toBeUndefined();
+
+    await t.post("/api/term/accept", { sessionId: "cli1", accepts: true });
+    await t.add({ title: "อีกงาน" });
+    await until(() => t.task().status === "running");
+    expect(t.task().session).toBe("cli1");
+    t.close();
+    await t.hook("SessionEnd");
+    expect(t.task().status).toBe("stopped");
+    expect(t.task().session).toBeUndefined();
+  } finally {
+    t.s.stop();
   }
 });

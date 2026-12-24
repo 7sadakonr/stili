@@ -62,6 +62,9 @@ const sessionColumn = (s) => (s.status === "waiting" || S.terminals.questions.so
 const columnOf = (t) => t.status === "running" ? (asksOf(t).length ? "you" : "doing")
   : { backlog: "backlog", queued: "todo", escalated: "you", stopped: "you", done: "review", pr: "review", closed: "done" }[t.status];
 const waitingOn = (t) => (t.blockedBy ?? []).map((id) => S.tasks.find((x) => x.id === id)).filter((x) => x && x.status !== "closed");
+/** แถว subagent ของ claude ใน terminal */
+const subRow = (a) => h("span", { className: `step ${a.status}` }, `${STEP_MARK[a.status]} ${a.title}`,
+  a.status === "doing" && a.activity ? h("span", { className: "m" }, a.activity) : null);
 const current = () => S.tasks.find((x) => x.id === selected);
 const options = (list, value) => {
   const el = list.map(([v, label]) => h("option", { value: v }, label));
@@ -168,13 +171,15 @@ function card(t) {
     : ["escalated", "stopped"].includes(t.status) ? t.reason?.split("\n")[0]
     : t.status === "pr" ? "เปิด PR แล้ว" : t.status === "done" ? t.reason ?? t.ws?.branch ?? "ตรวจแล้วกดปิดงาน" : null;
   const calm = ["pr", "done", "queued", "backlog"].includes(t.status) && !asks;
+  const term = t.session ? sessionOf(t) : null;
   const el = h("button", { className: `card${t.id === selected ? " sel" : ""}`, onclick: () => open(t.id), draggable: true },
     h("span", { className: "line" }, h("span", { className: "m" }, t.key), priorityTag(t)),
     h("span", { className: "title" }, t.title),
-    ...(steps.length > 1 ? steps.map((s) => h("span", { className: `step ${s.status}` },
+    ...(t.session ? steps.map((s) => subRow({ ...s, activity: term?.agents.find((a) => a.id === s.id)?.activity })) : []),
+    ...(!t.session && steps.length > 1 ? steps.map((s) => h("span", { className: `step ${s.status}` },
       `${STEP_MARK[s.status]} ${s.status === "doing" && s.slot ? `ลูกทีม ${s.slot} · ` : s.status === "todo" && t.status === "running" ? "รอคิว · " : ""}${s.title}`,
       h("span", { className: "m" }, t.team.members.find((m) => m.id === s.id)?.model))) : []),
-    t.session ? h("span", { className: "m" }, "▸ claude ใน terminal") : null,
+    t.session ? h("span", { className: "m" }, `▸ terminal ${term ? sessionName(term) : "(ปิดแล้ว)"}`) : null,
     t.openedBy ? h("span", { className: "tag ai" }, OPENED[t.openedBy.kind]) : null,
     t.attachments?.length ? h("span", { className: "tag" }, `ไฟล์แนบ ${t.attachments.length}`) : null,
     note ? h("span", { className: `m ${calm ? "" : "warn"}` }, note) : null,
@@ -191,6 +196,7 @@ function liveCard(s) {
   const el = h("button", { className: `card live${id === selected ? " sel" : ""}`, onclick: () => open(id) },
     h("span", { className: "line" }, h("span", { className: "m" }, "▸ terminal"), h("span", { className: "tag" }, sessionName(s))),
     h("span", { className: "title" }, s.prompt ?? "กำลังทำงาน"),
+    ...s.agents.map(subRow),
     s.status === "waiting" ? h("span", { className: "m warn" }, `รอคุณ: ${s.waitingFor ?? "ตอบใน terminal"}`) : null,
     !project ? h("span", { className: "m" }, projectName(s.projectId)) : null);
   el.dataset.id = id;
@@ -316,6 +322,11 @@ function renderSteps(t) {
   if (key === stepsKey) return;
   stepsKey = key;
   const name = (id) => steps.find((s) => s.id === id)?.title ?? id;
+  if (t.session) {
+    return $("steps").replaceChildren(...(steps.length ? [h("h2", {}, `subagent ${steps.filter((s) => s.status === "done").length}/${steps.length}`),
+      h("ul", {}, steps.map((s) => h("li", { className: `step ${s.status}` }, `${STEP_MARK[s.status]} ${s.title}`,
+        s.report ? h("pre", {}, s.report) : null)))] : []));
+  }
   $("steps").replaceChildren(...(steps.length ? [h("h2", {}, `งานย่อย ${steps.filter((s) => s.status === "done").length}/${steps.length}`),
     h("ul", {}, steps.map((s) => h("li", { className: `step ${s.status}` },
       `${STEP_MARK[s.status]} ${s.title}`,
@@ -422,12 +433,14 @@ function sessionRow(s) {
   let row = rows.get(s.sessionId);
   if (!row) {
     const input = h("input", { required: true, placeholder: "ฝากข้อความ", ariaLabel: "ฝากข้อความ", autocomplete: "off" });
-    row = { title: h("div", { className: "bar" }), info: h("div", {}), asks: h("div", {}), input };
+    const accepts = h("input", { type: "checkbox", onchange: () => post("/api/term/accept", { sessionId: s.sessionId, accepts: accepts.checked }) });
+    row = { title: h("div", { className: "bar" }), info: h("div", {}), asks: h("div", {}), input, accepts };
+    row.toggle = h("label", { className: "m" }, accepts, " รับงานจากบอร์ด");
     row.form = h("form", { className: "send", onsubmit: async (e) => {
       e.preventDefault();
       if (await post("/api/term/message", { sessionId: s.sessionId, text: input.value })) input.value = "";
     } }, input, h("button", { className: "pri" }, "ฝาก"));
-    row.el = h("article", { className: "agent" }, row.title, h("div", { className: "body" }, row.info, row.asks, row.form));
+    row.el = h("article", { className: "agent" }, row.title, h("div", { className: "body" }, row.info, row.asks, row.toggle, row.form));
     rows.set(s.sessionId, row);
   }
   const name = s.cwd.split("/").filter(Boolean).pop() || s.sessionId.slice(0, 8);
@@ -443,11 +456,14 @@ function sessionRow(s) {
     h("span", { className: "m" }, s.cwd),
     s.waitingFor ? h("p", { className: "warn" }, `claude กำลังรอ: ${s.waitingFor}`) : null,
     s.prompt ? h("p", {}, `คุณสั่ง: ${s.prompt}`) : null,
+    ...s.agents.map(subRow),
     s.lastText ? h("pre", {}, s.lastText) : null,
     ...s.messages.map((m) => h("p", { className: "m" }, `${m.sent ? "ส่งแล้ว" : "รอส่ง"}: ${m.text}`)),
     s.hooked ? null : h("p", { className: "m" }, "ยังไม่เชื่อม: สั่ง /reload-plugins ใน terminal นั้นแล้วพิมพ์อะไรก็ได้หนึ่งครั้ง หรือเปิดใหม่"),
   ].filter(Boolean));
   row.form.hidden = !s.hooked;
+  row.accepts.checked = s.accepts;
+  row.toggle.hidden = s.kind !== "interactive";
   fill(row.asks, S.terminals.questions.filter((q) => q.sessionId === s.sessionId).map((q) => askBox(q, name, "/api/term/answer")));
   return row.el;
 }
@@ -654,7 +670,7 @@ const target = () => follows?.projectId || project || $("cproject").value || S.p
 /** ตัวเลือกว่าให้ใครทำ ของโปรเจกต์หนึ่ง */
 function workers(projectId) {
   const clis = S.terminals.sessions.filter((s) => s.projectId === projectId && s.kind !== "background");
-  return [["", "ทีม AI (จัดเองตามงาน)"],
+  return [["", "อัตโนมัติ (claude ที่ว่าง ไม่มีใช้ทีมเบื้องหลัง)"], ["bg", "ทีมเบื้องหลัง"],
     ...clis.map((s) => [`s:${s.sessionId}`, `claude ใน terminal: ${sessionName(s)} (${!s.linked && !s.working ? "ยังไม่เชื่อม" : s.working ? "กำลังทำ จะส่งเมื่อว่าง" : "ว่าง"})`]),
     ...S.teams.map((t) => [t.id, `ทีมที่บันทึกไว้: ${t.name}`])];
 }
@@ -677,7 +693,7 @@ function renderComposer() {
   fresh.keep(target());
   $("follow").hidden = !follows;
   $("follow").replaceChildren(...(follows ? [`ต่อจาก ${follows.key} `, h("button", { type: "button", ariaLabel: "ยกเลิกการต่อจากงานเดิม", onclick: () => { follows = null; render(); } }, "×")] : []));
-  const team = $("cwho").value === "";
+  const team = ["", "bg"].includes($("cwho").value);
   $("cmode").disabled = $("cmodel").disabled = !team;
 }
 $("cproject").onchange = () => { composerKey = ""; renderComposer(); };
@@ -691,7 +707,7 @@ async function create(backlog) {
   const who = $("cwho").value;
   const r = await send("/api/tasks", {
     projectId: target(), title: long ? `${first.slice(0, 80)}…` : first, body: long ? text : rest.join("\n").trim(), backlog,
-    ...(who.startsWith("s:") ? { sessionId: who.slice(2) } : who ? { teamId: who } : { mode: $("cmode").value, model: $("cmodel").value }),
+    ...(who.startsWith("s:") ? { sessionId: who.slice(2) } : who && who !== "bg" ? { teamId: who } : { mode: $("cmode").value, model: $("cmodel").value, background: who === "bg" }),
     attachments: fresh.ids(), followsId: follows?.id,
   });
   fail(r.error);
@@ -773,10 +789,9 @@ function fillForProject(projectId) {
   pickWorker();
 }
 
-/** งานใน terminal ทำในโฟลเดอร์ของ session นั้นเสมอ */
+/** ตัวเลือกของทีมเบื้องหลังไม่มีผลกับงานที่ส่งเข้า terminal เอง */
 function pickWorker() {
-  const cli = $("taskTeam").value.startsWith("s:");
-  $("teamOnly").hidden = cli;
+  $("teamOnly").hidden = $("taskTeam").value.startsWith("s:");
 }
 $("taskProject").onchange = () => { inDialog.keep($("taskProject").value); fillForProject($("taskProject").value); };
 $("taskTeam").onchange = pickWorker;
@@ -796,7 +811,7 @@ $("taskDialog").onclose = async () => {
   if (choice !== "ok" && choice !== "backlog") return;
   const who = $("taskTeam").value;
   const r = await send("/api/tasks", {
-    projectId: $("taskProject").value, ...(who.startsWith("s:") ? { sessionId: who.slice(2) } : { teamId: who }), title: $("taskTitle").value, body: $("taskBody").value,
+    projectId: $("taskProject").value, ...(who.startsWith("s:") ? { sessionId: who.slice(2) } : who === "bg" ? { background: true } : { teamId: who }), title: $("taskTitle").value, body: $("taskBody").value,
     priority: $("taskPriority").value, blockedBy: $("taskBlocker").value ? [$("taskBlocker").value] : [], backlog: choice === "backlog",
     interview: $("taskInterview").checked, place: $("placeFolder").checked ? "folder" : "worktree", attachments: inDialog.ids(),
   });

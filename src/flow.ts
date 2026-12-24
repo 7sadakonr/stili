@@ -1,5 +1,6 @@
 // งานที่ AI จัดทีมเอง: Advisor แบ่งงาน → worker ทำใน worktree ของตัวเอง → ตรวจ → รวม → PR
 import { existsSync } from "node:fs";
+import { openCard, openFound } from "./cards";
 import * as git from "./git";
 import { blockedCommand } from "./guard";
 import { RateLimited } from "./agent";
@@ -7,7 +8,7 @@ import { advisorSystem, reviewStep, stepBrief } from "./prompts";
 import * as store from "./store";
 import { CONTINUE, Run, type Work } from "./runner";
 import type { Step } from "./store";
-import { autoTeam, worker, type Member } from "./teams";
+import { worker, type Member } from "./teams";
 import { ordered, parseReview, parseVerdict, type Card, type Found, type Verdict } from "./verdict";
 
 const MAX_TURNS = 10;
@@ -103,27 +104,14 @@ export class Flow extends Run {
   /** เป้าหมายใหญ่: เปิดการ์ดตามลำดับ แล้วปิดการ์ดเป้าหมาย */
   private openCards(cards: Card[]) {
     const ids = new Map<string, string>();
-    for (const c of ordered(cards)!) ids.set(c.id, this.openCard(c, "goal", c.after.map((a) => ids.get(a)!)).id);
+    for (const c of ordered(cards)!) ids.set(c.id, openCard(this.project, this.task, c, "goal", c.after.map((a) => ids.get(a)!)).id);
     this.note(`เปิดการ์ด ${cards.length} ใบ: ${cards.map((c) => c.title).join(", ")}`);
     this.finish("closed", { reason: `แตกเป็น ${cards.length} การ์ดแล้ว` });
   }
 
-  private openCard(c: Found, kind: "goal" | "found", blockedBy: string[] = []) {
-    const origin = kind === "goal" ? `จากเป้าหมาย: ${this.task.title}` : `เจอระหว่างทำ: ${this.task.title}`;
-    return store.addTask(this.project, {
-      title: c.title, body: `${c.body}\n\n(${origin})`, priority: c.priority, blockedBy, source: "web",
-      team: autoTeam(), auto: true, openedBy: { kind, task: this.task.id },
-      attachments: kind === "goal" ? this.task.attachments : undefined, skills: kind === "goal" ? this.task.skills : undefined,
-    });
-  }
-
-  /** งานที่เปิดจากการเจอระหว่างทำเปิดต่อไม่ได้อีก ไม่ให้งอกไม่จบ */
-  private openFound(found: Found[] = []) {
-    if (this.task.openedBy?.kind === "found") return;
-    const known = new Set(store.tasks(this.project).filter((t) => t.status !== "closed").map((t) => t.title));
-    const fresh = found.filter((c) => !known.has(c.title) && !!known.add(c.title));
-    for (const c of fresh) this.openCard(c, "found");
-    if (fresh.length) this.note(`เปิดการ์ดเพิ่มจากที่เจอ: ${fresh.map((c) => c.title).join(", ")}`);
+  private openFound(found?: Found[]) {
+    const opened = openFound(this.project, this.task, found);
+    if (opened.length) this.note(`เปิดการ์ดเพิ่มจากที่เจอ: ${opened.join(", ")}`);
   }
 
   /** สร้าง worker หนึ่งตัวต่องานย่อย */

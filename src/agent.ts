@@ -65,6 +65,8 @@ export class ClaudeAgent implements AgentLike {
       "--tools", "Bash,Read,Edit,Write,AskUserQuestion",
       "--model", this.o.model, "--autocompact", String(this.o.compact),
       "--append-system-prompt", this.o.system,
+      // ไม่โหลด settings ของผู้ใช้ จึงต้องปิดลายเซ็นใน commit และ PR เอง
+      "--settings", JSON.stringify({ attribution: { commit: "", pr: "" }, includeCoAuthoredBy: false }),
     ];
     const resume = this.session ?? this.o.resume;
     if (resume) args.push("--resume", resume);

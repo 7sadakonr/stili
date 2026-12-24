@@ -1,0 +1,112 @@
+// งานที่ claude ใน terminal ทำ: มันเป็น Orchestrator และแตก subagent ให้คุณดู ส่วน stili ตรวจ commit และเปิด PR
+import { openFound } from "./cards";
+import * as git from "./git";
+import { blockedCommand } from "./guard";
+import { extras } from "./prompts";
+import { runShell, type Deps } from "./runner";
+import * as store from "./store";
+import { parseVerdict } from "./verdict";
+
+const MAX_CHECKS = 3;
+
+const ending = `เมื่อจบ ตอบโดยมีบล็อก \`\`\`json หนึ่งบล็อกท้ายคำตอบเสมอ เลือกหนึ่งอย่าง:
+{"action":"done","title":"หัวข้อ commit/PR","summary":"ทำอะไรไป และตรวจอย่างไรได้ผลอย่างไร","risk":"สิ่งที่อาจพังและวิธีย้อน","checks":["bun test"],"found":[{"title":"บั๊กหรืองานนอกขอบเขตที่เจอ","body":"รายละเอียด","priority":3}]}
+{"action":"needs_info","questions":["คำถาม"]}
+{"action":"escalate","reason":"ทำไม่ได้เพราะอะไร"}
+checks คือคำสั่ง shell จริงที่ stili จะรันซ้ำเอง (เทสต์หรือ build ของโปรเจกต์ที่จบเอง) ห้ามใส่คำอธิบาย ไม่มีให้ใส่ []`;
+
+const where = (ws: store.Workspace | undefined) => (ws?.branch
+  ? `ทำงานทั้งหมดในโฟลเดอร์ ${ws.dir} เท่านั้น (git worktree ของงานนี้ branch ${ws.branch}) ใช้ path เต็ม และ cd เข้าโฟลเดอร์นี้ก่อนรันคำสั่ง ห้ามแก้ไฟล์ในโฟลเดอร์อื่น ห้าม push หรือเปิด PR เอง stili ทำให้`
+  : "ทำในโฟลเดอร์จริงของผู้ใช้ ห้าม commit, push หรือเปิด PR");
+
+/** ข้อความแรกที่ส่งเข้า terminal */
+export function brief(p: store.Project, t: store.Task): string {
+  return `งาน ${store.taskKey(p, t)}: ${t.title}
+
+${t.body}${extras(t)}
+
+# วิธีทำ
+- ${where(t.ws)}
+- คุณคือ Orchestrator: อ่านโค้ด แบ่งงาน แล้วใช้ Agent tool สร้าง subagent ทำแต่ละส่วน พร้อมกันไม่เกิน ${store.teamSize()} ตัว ตั้ง description ว่า "ลูกทีม 1: <งาน>" ห้ามให้สองตัวแก้ไฟล์เดียวกัน และบอก path เต็มของโฟลเดอร์งานในคำสั่งของทุกตัว
+- ทำครบแล้วใช้ subagent อีกตัว description "ผู้ตรวจ" ตรวจเทียบกับคำสั่งงานโดยรันและอ่านผลจริง ไม่ผ่านให้แก้
+- เรื่องที่เดาได้ให้เดาแล้วบอกใน summary
+
+${ending}`;
+}
+
+/** ข้อความต่อจากเดิม session อาจผ่านงานอื่นมาแล้ว จึงบอกโฟลเดอร์ซ้ำ */
+export const again = (p: store.Project, t: store.Task, text: string) =>
+  `เรื่องงาน ${store.taskKey(p, t)}: ${t.title}\n${text}\n\n(${where(t.ws)})\n${ending}`;
+
+interface Context {
+  deps: Partial<Deps>;
+  changed: () => void;
+  notify: (text: string) => void;
+  say: (sessionId: string, text: string) => void;
+}
+
+/** อ่านคำตอบที่จบรอบใน terminal แล้วย้ายการ์ดตามผล */
+export async function settle(ctx: Context, task: store.Task, last: string): Promise<void> {
+  const p = store.project(task.projectId);
+  if (!p) return;
+  const sid = task.session;
+  // ระหว่างรอคำสั่งตรวจหรือ gh ผู้ใช้อาจลากการ์ดออกไปแล้ว
+  const still = () => {
+    const now = store.findTask(task.id);
+    return now?.session === sid && (now?.status === "running" || now?.awaiting === "cli");
+  };
+  const move = (patch: Partial<store.Task>) => {
+    if (!still()) return false;
+    store.updateTask(task.id, patch);
+    ctx.changed();
+    return true;
+  };
+  const stuck = (reason: string, awaiting?: "cli") => {
+    if (move({ status: "escalated", reason, awaiting })) ctx.notify(`ต้องให้คนดู: ${task.title}`);
+  };
+  const v = parseVerdict(last);
+  const summary = (result: string) => ({ doing: "-", result: result || "(ไม่มีข้อความ)", failed: "-" });
+  if (v?.action === "needs_info") return stuck(`ต้องการข้อมูลเพิ่ม (ตอบในช่องข้อความ)\n${v.questions.map((q) => `- ${q}`).join("\n")}`, "cli");
+  if (v?.action === "escalate") return stuck(v.reason, "cli");
+  if (v?.action !== "done") {
+    move({ summary: summary(last) });
+    return stuck("claude จบรอบโดยยังไม่สรุปงาน ดูคำตอบล่าสุดแล้วส่งข้อความต่อ หรือคุยต่อใน terminal", "cli");
+  }
+  try {
+    const results: string[] = [];
+    const ws = task.ws;
+    if (ws?.branch) {
+      const checks = ((v as { checks?: unknown }).checks ?? []) as unknown[];
+      for (const command of checks.filter((c): c is string => typeof c === "string" && !!c.trim()).slice(0, 5)) {
+        if (blockedCommand(command, { root: ws.dir, place: task.place })) continue;
+        const r = await runShell(command, ws.dir, task.id);
+        if (!still()) return;
+        if (r.ok) { results.push(`\`${command}\` ผ่าน`); continue; }
+        const round = task.round + 1;
+        if (round >= MAX_CHECKS) return stuck(`คำสั่งตรวจ \`${command}\` ไม่ผ่าน ${round} ครั้ง\n${r.output.slice(-500)}`, "cli");
+        if (move({ status: "running", round, awaiting: undefined })) ctx.say(sid!, again(p, task, `คำสั่งตรวจ \`${command}\` ที่ stili รันเองไม่ผ่าน แก้ให้ผ่าน:\n${r.output}`));
+        return;
+      }
+    }
+    const done = { summary: summary(v.summary), results, awaiting: undefined, reason: undefined };
+    let patch: Partial<store.Task> = { ...done, status: "done" };
+    if (ws?.branch) {
+      if (!(await git.commit(ws, v.title, v.summary))) patch.reason = "ไม่มีอะไรต้อง merge อ่านคำตอบแล้วกดปิดงาน";
+      else if (task.prUrl || (await git.hasRemote(ws.dir))) {
+        const body = [
+          `## ทำอะไร\n${v.summary}`,
+          `## ผลตรวจ (stili รันเอง)\n${results.map((r) => `- ${r}`).join("\n") || "- ไม่มีคำสั่งตรวจในโปรเจกต์นี้"}`,
+          `## ความเสี่ยงและการย้อน\n${v.risk ?? "ไม่ได้ระบุ"}\n\nย้อนได้ด้วยการ revert PR นี้`,
+        ].join("\n\n");
+        if (!still()) return;
+        patch = { ...done, status: "pr", prUrl: await (ctx.deps.openPr ?? git.openPr)(ws, task, v.title, body) };
+      }
+    }
+    if (!move(patch)) return;
+    openFound(p, task, v.found);
+    ctx.notify(`เสร็จแล้ว: ${task.title}`);
+    ctx.changed();
+  } catch (e) {
+    stuck((e as Error).message, "cli");
+  }
+}
