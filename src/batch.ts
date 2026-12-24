@@ -138,8 +138,14 @@ export async function settleCard(p: Project, t: Task, ws: Workspace, title: stri
 export const joined = (p: Project, b: Batch) => store.tasks(p).filter((t) => t.batched?.id === b.id);
 
 /** สิ่งที่ stili ตัดสินใจแทนระหว่างไม่มีคนเฝ้า ผู้รีวิวต้องเห็น */
-export const decisions = (t: Task) => t.decided?.length
-  ? `\n\n### ติดแล้วลองใหม่เอง ${t.decided.length} ครั้ง\n${t.decided.map((d) => `- ${d}`).join("\n")}` : "";
+export const decisions = (t: Task) => {
+  const retried = t.decided?.length
+    ? `\n\n### ติดแล้วลองใหม่เอง ${t.decided.length} ครั้ง\n${t.decided.map((d) => `- ${d}`).join("\n")}` : "";
+  const loops = t.loops ?? [];
+  if (loops.length <= 1 && loops.every((l) => l.pass)) return retried;
+  const rounds = loops.map((l, i) => `- รอบ ${i + 1}: ${l.pass ? "ผ่าน" : "ยังขาด"} ${l.reason.replace(/\s+/g, " ")}`.slice(0, 300));
+  return `${retried}\n\n### รอบที่ทำจนถึงเป้าหมาย\n${rounds.join("\n")}`;
+};
 
 function describe(p: Project, b: Batch): { title: string; body: string } {
   const cards = joined(p, b);

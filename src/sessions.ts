@@ -21,6 +21,8 @@ export interface Sub {
   parent?: string; model?: string;
   /** ลำดับการเริ่ม ใช้บอกว่าผลตรวจมาหลังงานรอบไหน */
   seq: number;
+  /** ลำดับที่จบ ใช้ร่วมชุดเดียวกับ seq */
+  end?: number;
 }
 /** subagent ที่ถูกสั่งสร้างแล้วแต่ยังไม่แจ้งเริ่ม */
 export interface Spawn { title: string; type: string; parent?: string; model?: string }
@@ -199,7 +201,7 @@ export class Terminals {
     const childrenBusy = () => list.some((a) => a.parent === id && a.status === "doing") || !!this.spawning.get(sid)?.some((a) => a.parent === id);
     if (event === "SubagentStart") {
       // ตัวที่รอทีมย่อยถูกปลุกขึ้นมาใหม่
-      if (found) Object.assign(found, { status: "doing", activity: undefined, seq: ++this.seq });
+      if (found) Object.assign(found, { status: "doing", activity: undefined, seq: ++this.seq, end: undefined });
       else {
         const queue = this.spawning.get(sid) ?? [];
         const at = Math.max(0, queue.findIndex((a) => a.type === input.agent_type));
@@ -212,7 +214,7 @@ export class Terminals {
       found.report = input.last_assistant_message?.slice(-1500);
       // จบรอบทั้งที่ลูกทีมยังทำอยู่ จะถูกปลุกมาทำต่อ
       if (childrenBusy()) found.activity = "รอทีมย่อย";
-      else Object.assign(found, { status: "done", activity: undefined });
+      else Object.assign(found, { status: "done", activity: undefined, end: ++this.seq });
     }
     else if (input.tool) found.activity = input.tool;
     this.o.subagents?.(sid, this.subs.get(sid)!);
