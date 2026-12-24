@@ -20,7 +20,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Agent|Bash|Edit|Write|NotebookEdit",
+        "matcher": "Agent|Bash|Edit|Write|NotebookEdit|mcp__.*arctri.*",
         "hooks": [
           {
             "type": "command",
