@@ -60,7 +60,7 @@ main{flex:1;display:grid;gap:12px;padding:12px;min-height:0}
 #hint{margin-bottom:8px}
 .column{flex:1 0 146px;min-width:0;display:flex;flex-direction:column;min-height:0;border:1px solid var(--line);border-radius:8px;padding:8px}
 .column.over{border-color:var(--acc);background:color-mix(in srgb,var(--acc) 8%,transparent)}
-.column h2{display:flex;gap:8px;align-items:center}
+.column h2{display:flex;gap:8px;align-items:center;white-space:nowrap}
 .cards{overflow-y:auto;flex:1;min-height:60px}
 .card{display:block;width:100%;text-align:left;padding:8px 10px;margin-bottom:8px;overflow-wrap:anywhere}
 .card.live{border-style:dashed}
@@ -171,7 +171,7 @@ dialog label.inline>*{display:inline;width:auto}
 dialog menu{margin-top:10px}
 ol{padding-left:20px;margin:6px 0}
 #search{width:170px}
-.column.empty{flex:0 1 92px}
+.column.empty{flex:0 0 92px}
 .column.empty.over{flex-basis:146px}
 .card:focus-visible{border-color:var(--acc)}
 .pick{display:flex;width:100%;gap:10px;align-items:center;text-align:left;border-color:transparent}
