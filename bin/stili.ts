@@ -2,6 +2,7 @@
 import { existsSync, openSync, mkdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { fromEnv } from "../src/arctri";
+import { diskWarning } from "../src/disk";
 import * as store from "../src/store";
 import * as tty from "../src/tty";
 
@@ -189,6 +190,8 @@ async function main([cmd, ...args]: string[]) {
     }
   } else if (cmd === "status") {
     const { teams } = await import("../src/teams");
+    const low = diskWarning();
+    if (low) console.log(low);
     console.log((await alive()) ? "server: เปิดอยู่" : "server: ปิดอยู่");
     console.log(`ทีม: ${teams().map((t) => t.name).join(", ")}`);
     for (const p of store.projects()) {

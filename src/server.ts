@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as arctri from "./arctri";
 import * as cli from "./cli";
+import { diskWatch } from "./disk";
 import { Flow } from "./flow";
 import * as batch from "./batch";
 import * as git from "./git";
@@ -480,7 +481,9 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     else if (!want && awake) { awake.kill(); awake = undefined; }
   }
 
+  const disk = diskWatch(notify);
   function tick() {
+    disk();
     retry();
     for (const p of store.projects()) if (store.batching(p)) void collect(p).catch((e) => console.error(`รวมงานของ ${p.name} ไม่สำเร็จ: ${e.message}`));
     pick();
