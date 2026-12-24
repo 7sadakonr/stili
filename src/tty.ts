@@ -53,7 +53,7 @@ function board(s: any, all: boolean): string {
     for (const t of list) {
       const worker = mine.findIndex((w: any) => w.sessionId === t.session);
       const where = t.status === "running" ? (worker >= 0 ? `คนงาน ${worker + 1}` : t.session ? "terminal" : "เบื้องหลัง")
-        : t.status === "queued" && s.settings.run === "tabs" && !t.background ? (mine.length ? "รอคนงานว่าง" : "รอแท็บคนงาน (stili work)")
+        : t.status === "queued" && s.settings.run === "tabs" && !t.background && mine.length ? "รอคนงานว่าง"
         : t.prUrl ?? t.reason?.split("\n")[0] ?? "";
       const steps = t.status === "running" || t.status === "escalated" ? (t.steps ?? []).map((x: any) => `${x.id} ${MARK[x.status]}`).join(" ") : "";
       out.push(`  ${t.key.padEnd(8)} ${STATUS[t.status].padEnd(8)} ${t.title.split("\n")[0].slice(0, 50)}${where ? `  — ${where}` : ""}${steps ? `  [${steps}]` : ""}`);

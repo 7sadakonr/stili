@@ -216,7 +216,7 @@ function card(t) {
     : blockers.length ? `รอ ${blockers.map((b) => b.key).join(", ")}${waitOf(t) ? ` · ${waitOf(t).reason.split("\n")[0]}` : ""}`
     : t.hold && t.status === "backlog" ? "พักไว้ AI ไม่หยิบ"
     : t.status === "queued" && S.settings.run === "tabs" && !t.background && t.auto && !t.session
-      ? (S.terminals.sessions.some((s) => s.worker && s.projectId === t.projectId) ? "รอคนงานว่าง" : "รอแท็บคนงาน — พิมพ์ stili work")
+      && S.terminals.sessions.some((s) => s.worker && s.projectId === t.projectId) ? "รอคนงานว่าง"
     : t.session && t.status === "queued" ? "รอ claude ใน terminal ว่างและเชื่อมแล้ว"
     : t.status === "queued" && t.waitUntil ? mark(t)
     : ["escalated", "stopped"].includes(t.status) ? t.reason?.split("\n")[0]
