@@ -14,7 +14,8 @@ const lines = (a: string, b = "two") => `${a}\n${"-\n".repeat(5)}${b}\n`;
 
 /** การ์ดที่เปิด PR ไว้แล้ว โดยแก้ไฟล์ตามที่กำหนด */
 async function prCard(p: store.Project, title: string, file: string, content: string, extra: Partial<store.Task> = {}) {
-  const task = store.addTask(p, { title, source: "web", team: autoTeam(), auto: true });
+  // backlog: server ที่เปิดอยู่ต้องไม่หยิบไปรันก่อนตั้งเป็น pr
+  const task = store.addTask(p, { title, source: "web", team: autoTeam(), auto: true, backlog: true });
   const ws = await git.prepare(p, task);
   writeFileSync(join(ws.dir, file), content);
   await git.commit(ws, title, title);

@@ -1,5 +1,5 @@
 {
   "name": "stili",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "ศูนย์ควบคุม agent และ agent team บน localhost พร้อมดูและตอบ session ใน terminal"
 }

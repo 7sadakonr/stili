@@ -5,7 +5,7 @@ import * as store from "./store";
 export interface HookInput {
   hook_event_name: string; session_id: string; cwd?: string; agent_id?: string;
   tool_name?: string; tool_input?: any; last_assistant_message?: string; config_dir?: string; prompt?: string;
-  agent_type?: string; tool?: string; background_tasks?: { type?: string; status?: string }[];
+  agent_type?: string; tool?: string; edited?: boolean; background_tasks?: { type?: string; status?: string }[];
 }
 /** subagent ที่ claude ใน terminal เปิด */
 export interface Sub { id: string; type: string; title: string; status: "doing" | "done"; activity?: string; report?: string }
@@ -17,7 +17,12 @@ interface Ask { id: string; sessionId: string; agentId?: string; tool: string; i
 const INTERRUPTED_AFTER_MS = 15_000;
 /** ข้อความที่ปลุก session ต้องบอกว่ามาจากไหน */
 const fromWeb = (text: string) => `ข้อความจากผู้ใช้ของเครื่องนี้ ส่งผ่านหน้าเว็บ stili (plugin ที่ผู้ใช้ติดตั้งเอง):\n${text}`;
-interface Hooked { cwd: string; lastText?: string; prompt?: string; busy?: boolean; since: number }
+interface Hooked {
+  cwd: string; lastText?: string; prompt?: string; busy?: boolean; since: number;
+  /** รอบนี้ยังไม่ได้แจ้งว่าเป็นงาน */
+  idleTurn?: boolean;
+}
+const STOP = { continue: false, stopReason: "ผู้ใช้สั่งหยุดจากบอร์ด stili" };
 
 /** คำตอบจาก terminal ไม่แจ้ง hook ที่รออยู่ ถ้า claude ไม่ได้รออะไรแล้วเกินเวลานี้ ถือว่าตอบไปแล้ว */
 const ANSWERED_AFTER_MS = 8000;
@@ -42,6 +47,8 @@ export class Terminals {
   private subs = new Map<string, Sub[]>();
   /** ชื่องานของ subagent ที่กำลังจะเริ่ม มาก่อน SubagentStart ตามลำดับ */
   private titles = new Map<string, string[]>();
+  /** session ที่สั่งหยุดไว้ จนกว่าจะมีคำสั่งใหม่ */
+  private halted = new Set<string>();
   private refreshing = false;
   private seq = 0;
   private last = "";
@@ -50,6 +57,11 @@ export class Terminals {
     changed: () => void; exclude: () => Set<string>; list?: typeof claudeAgents;
     stopped?: (sessionId: string, lastText: string, pending: number) => void; ended?: (sessionId: string) => void;
     subagents?: (sessionId: string, list: Sub[]) => void;
+    /** ผู้ใช้พิมพ์คำสั่งใน terminal */
+    prompted?: (sessionId: string, text: string) => void;
+    /** รอบนี้แก้ไฟล์หรือเปิด subagent */
+    worked?: (sessionId: string, cwd: string, prompt: string) => void;
+    interrupted?: (sessionId: string) => void;
   }) {}
 
   async refresh() {
@@ -69,7 +81,10 @@ export class Terminals {
       this.listed = next;
       for (const id of gone) this.end(id);
       for (const [id, h] of this.hooked)
-        if (h.busy && next.get(id)?.status === "idle" && Date.now() - h.since > INTERRUPTED_AFTER_MS) h.busy = false;
+        if (h.busy && next.get(id)?.status === "idle" && Date.now() - h.since > INTERRUPTED_AFTER_MS) {
+          h.busy = false;
+          this.o.interrupted?.(id);
+        }
       for (const a of this.asks.values()) {
         const status = next.get(a.sessionId)?.status;
         if (status && status !== "waiting" && Date.now() - a.at > ANSWERED_AFTER_MS) this.close(a, null);
@@ -135,6 +150,7 @@ export class Terminals {
   say(sessionId: string, text: string) {
     if (!this.hooked.has(sessionId)) throw new Error("session นี้ยังไม่เชื่อมกับ stili");
     const sent = this.send(sessionId, fromWeb(text));
+    Object.assign(this.hooked.get(sessionId)!, { prompt: text.slice(0, 2000), idleTurn: true });
     this.inbox.set(sessionId, [...(this.inbox.get(sessionId) ?? []), { text, sent }].slice(-10));
     this.publish();
   }
@@ -144,8 +160,20 @@ export class Terminals {
     if (!resolve) return false;
     this.waiters.delete(sessionId);
     this.busy(sessionId, true);
+    this.halted.delete(sessionId);
     resolve(message);
     return true;
+  }
+
+  agents(sessionId: string): Sub[] {
+    return this.subs.get(sessionId) ?? [];
+  }
+
+  /** หยุดจริง: claude และ subagent หยุดที่ขั้นถัดไป คำขอสิทธิ์ที่ค้างถูกปัด */
+  interrupt(sessionId: string) {
+    this.halted.add(sessionId);
+    for (const a of this.asks.values()) if (a.sessionId === sessionId) this.answer(a.id, { allow: false, message: STOP.stopReason });
+    this.publish();
   }
 
   private busy(sessionId: string, busy: boolean) {
@@ -168,11 +196,14 @@ export class Terminals {
   }
 
   /** hook รอข้อความ คืน null เมื่อครบเวลาหรือมีตัวใหม่มาแทน */
-  wake(sessionId: string, cwd: string, signal: AbortSignal, holdMs: number): Promise<{ message: string | null; done?: boolean }> {
+  wake(sessionId: string, cwd: string, signal: AbortSignal, holdMs: number, event?: string): Promise<{ message: string | null; done?: boolean }> {
+    // ระหว่างรอบใช้แค่เติมตัวรอที่ขาด (หลังถูกสั่งหยุดจะไม่มี Stop มาเติมให้)
+    const midTurn = event === "PostToolBatch";
+    if (midTurn && this.waiters.has(sessionId)) return Promise.resolve({ message: null, done: true });
     const h = this.hooked.get(sessionId);
     this.hooked.set(sessionId, { ...h, cwd: cwd || h?.cwd || "", since: h?.since ?? Date.now() });
     this.waiters.get(sessionId)?.(null);
-    const queued = (this.inbox.get(sessionId) ?? []).filter((m) => !m.sent);
+    const queued = midTurn ? [] : (this.inbox.get(sessionId) ?? []).filter((m) => !m.sent);
     if (queued.length) {
       queued.forEach((m) => (m.sent = true));
       this.busy(sessionId, true);
@@ -208,6 +239,7 @@ export class Terminals {
     this.hooked.delete(sid);
     this.inbox.delete(sid);
     this.listed.delete(sid);
+    this.halted.delete(sid);
     this.reset(sid);
     if (known) this.o.ended?.(sid);
   }
@@ -243,11 +275,37 @@ export class Terminals {
       ...known, cwd: input.cwd ?? known?.cwd ?? "", since: known?.since ?? Date.now(),
       lastText: (input.agent_id ? undefined : input.last_assistant_message?.slice(-4000)) ?? known?.lastText,
     });
+    const notification = !!input.prompt?.startsWith("<task-notification");
+    if (event === "UserPromptSubmit" && !notification) {
+      this.halted.delete(sid);
+      this.subs.set(sid, this.agents(sid).filter((a) => a.status === "doing"));
+    }
     this.subagent(sid, input);
     // การแจ้งว่างานเบื้องหลังเสร็จไม่ใช่สิ่งที่ผู้ใช้พิมพ์
-    if (event === "UserPromptSubmit") Object.assign(this.hooked.get(sid)!, { busy: true, since: Date.now() }, input.prompt?.startsWith("<task-notification") ? {} : { prompt: input.prompt?.slice(0, 500) });
+    if (event === "UserPromptSubmit") {
+      Object.assign(this.hooked.get(sid)!, { busy: true, since: Date.now() }, notification ? {} : { prompt: input.prompt?.slice(0, 2000), idleTurn: true });
+      if (!notification && input.prompt) this.o.prompted?.(sid, input.prompt.slice(0, 2000));
+    }
     else if (event === "PostToolBatch" && !input.agent_id) this.busy(sid, true);
     else if (event === "Stop") this.busy(sid, false);
+
+    const h = this.hooked.get(sid)!;
+    if (h.idleTurn && (event === "SubagentStart" || (event === "PostToolBatch" && input.edited))) {
+      h.idleTurn = false;
+      this.o.worked?.(sid, h.cwd, h.prompt ?? "");
+    }
+
+    if (this.halted.has(sid) && (event === "PostToolBatch" || (event === "UserPromptSubmit" && notification))) {
+      // ถูกหยุดแล้วจะไม่มี Stop ของรอบนี้
+      if (!input.agent_id) {
+        this.busy(sid, false);
+        for (const a of this.agents(sid)) a.status = "done";
+      }
+      this.publish();
+      return STOP;
+    }
+    if (this.halted.has(sid) && event === "PermissionRequest")
+      return { hookSpecificOutput: { hookEventName: event, decision: { behavior: "deny", message: STOP.stopReason } } };
 
     if (event === "PermissionRequest") {
       // ไม่มีใครเปิดหน้าเว็บ ไม่ต้องให้ hook ค้าง

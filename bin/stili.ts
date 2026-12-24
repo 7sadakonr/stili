@@ -57,7 +57,8 @@ async function hook() {
       agent_type: i.agent_type,
       background_tasks: i.background_tasks?.map((t: any) => ({ type: t.type, status: t.status })),
       tool: used && `${used.tool_name} ${used.tool_input?.file_path?.split("/").pop() ?? used.tool_input?.command ?? used.tool_input?.pattern ?? ""}`.slice(0, 80),
-      prompt: i.prompt?.slice(0, 500),
+      prompt: i.prompt?.slice(0, 2000),
+      edited: i.tool_calls?.some((c: any) => /^(Edit|Write|NotebookEdit)$/.test(c.tool_name)),
       config_dir: process.env.CLAUDE_CONFIG_DIR ?? "",
     }),
     signal: AbortSignal.timeout(i.hook_event_name === "PermissionRequest" ? 3_500_000 : 4000),
@@ -80,7 +81,7 @@ async function wake() {
       const res = await fetch(`http://127.0.0.1:${info.port}/api/wake`, {
         method: "POST",
         headers: { authorization: `Bearer ${info.token}`, "content-type": "application/json" },
-        body: JSON.stringify({ session_id: i.session_id, cwd: i.cwd, config_dir: process.env.CLAUDE_CONFIG_DIR ?? "" }),
+        body: JSON.stringify({ hook_event_name: i.hook_event_name, session_id: i.session_id, cwd: i.cwd, config_dir: process.env.CLAUDE_CONFIG_DIR ?? "" }),
         signal: AbortSignal.timeout(280_000),
       });
       if (res.ok) {

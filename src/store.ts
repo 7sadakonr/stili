@@ -50,6 +50,8 @@ export interface Task {
   checks?: string[]; setup?: string;
   /** ยอด branch หลักที่เคยรวมเข้าการ์ดนี้ ไม่ลองซ้ำกับยอดเดิม */
   syncedBase?: string;
+  /** การ์ดของงานที่ผู้ใช้พิมพ์สั่งใน terminal เอง */
+  adopted?: boolean;
   /** กำลังแก้ PR ให้เข้ากับ branch หลัก */
   syncing?: boolean;
   /** การ์ดอื่นกำลังแก้อะไร ใส่ในคำสั่งงาน */

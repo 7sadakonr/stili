@@ -190,6 +190,7 @@ function card(t) {
       h("span", { className: "m" }, t.team.members.find((m) => m.id === s.id)?.model))) : []),
     t.session ? h("span", { className: "m" }, `▸ terminal ${term ? sessionName(term) : "(ปิดแล้ว)"}`) : null,
     t.openedBy ? h("span", { className: "tag ai" }, OPENED[t.openedBy.kind]) : null,
+    t.session && t.status === "running" ? stopButton("⏹ หยุด", () => post("/api/stop", { taskId: t.id })) : null,
     t.attachments?.length ? h("span", { className: "tag" }, `ไฟล์แนบ ${t.attachments.length}`) : null,
     note ? h("span", { className: `m ${calm ? "" : "warn"}` }, note) : null,
     ...prNotes(t),
@@ -250,6 +251,7 @@ function renderBoard() {
   // วาดใหม่ระหว่างลากจะทำให้การลากหลุด
   if (dragging) return;
   const focused = document.activeElement?.closest(".cards") ? document.activeElement.dataset.id : null;
+  renderTerms();
   const list = visible();
   for (const c of columns) {
     const mine = list.filter((t) => columnOf(t) === c.id);
@@ -262,6 +264,38 @@ function renderBoard() {
     c.cards.scrollTop = scroll;
   }
   if (focused) document.querySelector(`#board .cards [data-id="${focused}"]`)?.focus();
+}
+
+/** claude แบบ terminal ของโปรเจกต์หนึ่ง */
+const terminalsOf = (projectId) => S.terminals.sessions.filter((s) => s.projectId === projectId && s.kind !== "background");
+const assignTo = (taskId, s) => post("/api/tasks/assign", { taskId, sessionId: s.sessionId });
+const stopButton = (label, onclick) => h("span", {
+  className: "stop", role: "button", tabIndex: 0,
+  onclick: (e) => { e.stopPropagation(); onclick(); },
+  onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); onclick(); } },
+}, label);
+
+/** แถบ terminal เหนือบอร์ด: ดูว่าใครทำอะไร สั่งหยุด และลากการ์ดมาสั่งงาน */
+function renderTerms() {
+  const list = project ? terminalsOf(project) : [];
+  $("terms").hidden = !list.length;
+  $("terms").replaceChildren(...(list.length ? [h("span", { className: "m" }, "ลากการ์ดมาวางเพื่อสั่งงาน")] : []), ...list.map((s) => {
+    const task = S.tasks.find((t) => t.session === s.sessionId && t.status === "running");
+    const linked = s.linked || s.hooked;
+    const status = !linked ? "ยังไม่เชื่อม" : s.status === "waiting" ? "รอคุณตอบ" : task ? `กำลังทำ ${task.key}` : s.working ? "กำลังทำ" : "ว่าง";
+    const el = h("div", { className: `term${linked ? "" : " off"}` },
+      h("button", { type: "button", onclick: () => open(task?.id ?? `s:${s.sessionId}`) }, `${s.working || task ? "●" : "○"} ${sessionName(s)} · ${status}`),
+      task || s.working ? stopButton("⏹ หยุด", () => post("/api/term/stop", { sessionId: s.sessionId })) : null);
+    el.ondragover = (e) => { if (dragging && linked) { e.preventDefault(); el.classList.add("over"); } };
+    el.ondragleave = () => el.classList.remove("over");
+    el.ondrop = (e) => {
+      e.preventDefault();
+      const id = dragging;
+      dragging = null;
+      if (id) assignTo(id, s).then(schedule);
+    };
+    return el;
+  }));
 }
 
 /** แผงของ session ใน terminal ใช้แถวเดียวกับแท็บ Terminal */
@@ -346,7 +380,8 @@ function renderSteps(t) {
 let headKey = "";
 function renderHead(t) {
   const others = S.tasks.filter((x) => x.projectId === t.projectId && x.id !== t.id && x.status !== "closed");
-  const key = JSON.stringify([t, others.map((x) => x.id), !!S.running[t.id]]);
+  const clis = terminalsOf(t.projectId);
+  const key = JSON.stringify([t, others.map((x) => x.id), !!S.running[t.id], clis.map((s) => [s.sessionId, sessionName(s)])]);
   if (key === headKey) return;
   headKey = key;
   const safeUrl = t.prUrl?.startsWith("https://") ? t.prUrl : null;
@@ -364,6 +399,11 @@ function renderHead(t) {
   const blocker = h("select", { ariaLabel: "รองาน", onchange: () => post("/api/tasks/update", { taskId: t.id, blockedBy: blocker.value ? [blocker.value] : [] }) });
   options([["", "ไม่ต้องรองานอื่น"], ...others.map((x) => [x.id, `รอ ${x.key} ${x.title}`])], t.blockedBy?.[0] ?? "")(blocker);
 
+  const gone = !!t.session && !sessionOf(t);
+  const assignable = clis.length && !S.running[t.id] && t.status !== "closed" && (t.status !== "running" || gone);
+  const who = h("select", { ariaLabel: "ส่งให้ claude ตัวไหน", onchange: () => { if (who.value) assignTo(t.id, clis.find((s) => s.sessionId === who.value)); headKey = ""; } });
+  if (assignable) options([["", "ส่งให้ terminal…"], ...clis.map((s) => [s.sessionId, `terminal: ${sessionName(s)}`])], "")(who);
+
   $("head").replaceChildren(...[
     h("h2", {}, `${t.key} ${t.title}`),
     h("span", { className: "m" }, t.session
@@ -374,7 +414,7 @@ function renderHead(t) {
     t.reason ? h("p", { className: t.status === "done" || t.awaiting || t.status === "closed" ? "m" : "bad" }, t.reason) : null,
     t.attachments?.length ? h("div", { className: "chips" }, t.attachments.map((f) => chip(t.projectId, f.path.split("/").pop(), f.name))) : null,
     waiting ? h("div", { className: "row" }, priority, blocker) : null,
-    t.body ? h("details", {}, h("summary", {}, "รายละเอียดงาน"), h("pre", {}, t.body)) : null,
+    t.body ? h("details", { open: !!t.adopted }, h("summary", {}, t.adopted ? "คำสั่งที่พิมพ์" : "รายละเอียดงาน"), h("pre", {}, t.body)) : null,
     t.results?.length ? h("details", {}, h("summary", {}, "ผลตรวจที่ stili รันเอง"), h("pre", {}, t.results.join("\n"))) : null,
     t.plan ? h("details", { open: t.status === "running" }, h("summary", {}, `แผน (${t.plan.stories.length})`),
       h("ol", {}, t.plan.stories.map((s) => h("li", {}, s.title, h("span", { className: "m" }, `เกณฑ์ผ่าน: ${s.accept}`)))),
@@ -385,6 +425,7 @@ function renderHead(t) {
       t.status === "backlog" && t.hold ? act("ให้ AI หยิบได้", () => post("/api/tasks/update", { taskId: t.id, hold: false })) : null,
       t.status === "queued" ? act("เก็บไว้ Backlog", () => move(t.id, "backlog")) : null,
       moveTo,
+      assignable ? who : null,
       busy || t.status === "queued" ? act("หยุดงาน", () => post("/api/stop", { taskId: t.id })) : null,
       !busy && ["done", "pr", "escalated", "stopped"].includes(t.status) ? act("ปิดงาน (เสร็จ)", () => move(t.id, "closed"), t.status === "done" ? "pri" : "") : null,
       !busy && !waiting ? act("เริ่มใหม่ตั้งแต่ต้น", () => post("/api/requeue", { taskId: t.id })) : null,

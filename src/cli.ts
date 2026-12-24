@@ -21,6 +21,7 @@ const where = (ws: store.Workspace | undefined) => (ws?.branch
 
 /** ข้อความแรกที่ส่งเข้า terminal */
 export function brief(p: store.Project, t: store.Task): string {
+  if (t.adopted) return t.body;
   return `งาน ${store.taskKey(p, t)}: ${t.title}
 
 ${t.body}${extras(t)}
@@ -36,7 +37,7 @@ ${ending}`;
 
 /** ข้อความต่อจากเดิม session อาจผ่านงานอื่นมาแล้ว จึงบอกโฟลเดอร์ซ้ำ */
 export const again = (p: store.Project, t: store.Task, text: string) =>
-  `เรื่องงาน ${store.taskKey(p, t)}: ${t.title}\n${text}\n\n(${where(t.ws)})\n${ending}`;
+  t.adopted ? text : `เรื่องงาน ${store.taskKey(p, t)}: ${t.title}\n${text}\n\n(${where(t.ws)})\n${ending}`;
 
 interface Context {
   deps: Partial<Deps>;

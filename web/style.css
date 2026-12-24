@@ -62,6 +62,13 @@ main{flex:1;display:grid;gap:12px;padding:12px;min-height:0}
 .cards{overflow-y:auto;flex:1;min-height:60px}
 .card{display:block;width:100%;text-align:left;padding:8px 10px;margin-bottom:8px;overflow-wrap:anywhere}
 .card.live{border-style:dashed}
+#terms{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px}
+#terms[hidden]{display:none}
+.term{display:flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:6px;background:var(--panel);padding:2px 6px}
+.term>button{border:0;background:none}
+.term.off{opacity:.6}
+.term.over{border-color:var(--acc);background:color-mix(in srgb,var(--acc) 10%,var(--panel))}
+.stop{display:inline-block;font-size:12px;color:var(--bad);border:1px solid var(--line);border-radius:6px;padding:1px 8px;cursor:pointer}
 .card.sel{border-color:var(--acc);background:color-mix(in srgb,var(--acc) 10%,var(--panel))}
 .card>span{display:block}
 .card .line{display:flex;justify-content:space-between;gap:8px}

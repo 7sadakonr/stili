@@ -360,3 +360,81 @@ test("tasks stay in the background when the CLI is switched off, and closing it 
     t.s.stop();
   }
 });
+
+test("work typed in the terminal becomes a card that stays; chat does not", async () => {
+  const t = await terminal();
+  const type = (prompt: string) => t.hook("UserPromptSubmit", { prompt });
+  const end = (text: string) => t.hook("Stop", { last_assistant_message: text, background_tasks: [] });
+  const cards = () => store.allTasks();
+  try {
+    await t.link();
+    await type("สวัสดี");
+    await t.hook("PostToolBatch", { tool: "Read a.ts", edited: false });
+    await end("สวัสดี");
+    expect(cards()).toHaveLength(0);
+
+    await type("แก้หน้าตะกร้า\nให้ responsive");
+    await t.hook("PostToolBatch", { tool: "Edit cart.ts", edited: true });
+    expect(cards()).toMatchObject([{ title: "แก้หน้าตะกร้า", status: "running", adopted: true, session: "cli1", place: "folder" }]);
+    await end("แก้แล้ว");
+    expect(cards()[0]).toMatchObject({ status: "done", summary: { result: "แก้แล้ว" } });
+
+    // คำสั่งต่อต่อท้ายใบเดิม
+    await type("เปลี่ยนสีด้วย");
+    expect(cards()).toMatchObject([{ status: "running", body: "แก้หน้าตะกร้า\nให้ responsive\n\nเปลี่ยนสีด้วย" }]);
+    await end("เปลี่ยนแล้ว");
+
+    // ปิดการ์ดแล้ว งานถัดไปเป็นใบใหม่ และ subagent ติดมากับการ์ด
+    await t.post("/api/tasks/move", { taskId: cards()[0]!.id, to: "closed" });
+    await type("เพิ่มปุ่ม export");
+    await t.hook("PreToolUse", { tool_name: "Agent", tool_input: { description: "ลูกทีม 1" } });
+    await t.hook("SubagentStart", { agent_id: "a1", agent_type: "general-purpose" });
+    expect(cards()).toHaveLength(2);
+    expect(cards()[1]).toMatchObject({ title: "เพิ่มปุ่ม export", steps: [{ title: "ลูกทีม 1", status: "doing" }] });
+
+    // ปิด terminal กลางงาน การ์ดยังอยู่
+    t.close();
+    await t.hook("SessionEnd");
+    expect(cards()[1]).toMatchObject({ status: "done", reason: "terminal ถูกปิดก่อนจบรอบ" });
+  } finally {
+    t.s.stop();
+  }
+});
+
+test("stop really stops the CLI and its subagents, and a card can be handed to a terminal", async () => {
+  const t = await terminal();
+  const out = async (event: string, extra: object = {}) => ((await (await t.hook(event, extra)).json()) as any).output;
+  try {
+    const first = await t.link();
+    // ตัวรอถูกใช้ไปกับการปลุก เหมือนงานที่ส่งจากบอร์ด
+    await t.post("/api/term/message", { sessionId: "cli1", text: "เริ่มได้" });
+    await first.woken;
+    await t.hook("UserPromptSubmit", { prompt: "งานยาว" });
+    await t.hook("PostToolBatch", { edited: true });
+    const card = () => store.allTasks()[0]!;
+    await t.post("/api/stop", { taskId: card().id });
+    expect(card().status).toBe("stopped");
+    expect(await out("PostToolBatch", { agent_id: "a1" })).toMatchObject({ continue: false });
+    expect(await out("PostToolBatch")).toMatchObject({ continue: false });
+    expect(await out("UserPromptSubmit", { prompt: "<task-notification>x" })).toMatchObject({ continue: false });
+    // คำสั่งใหม่จากผู้ใช้ยกเลิกการหยุด
+    await t.hook("UserPromptSubmit", { prompt: "ทำต่อ" });
+    expect(await out("PostToolBatch", { edited: true })).toBeNull();
+    await t.hook("Stop", { last_assistant_message: "จบ", background_tasks: [] });
+
+    // การ์ดใน Backlog ลากใส่ terminal แล้วได้คำสั่งงาน
+    store.setAutoPick(t.p.id, false);
+    await t.add({ title: "งานจาก backlog", backlog: true });
+    // หลังถูกหยุดไม่มี Stop มาเติมตัวรอ PostToolBatch เติมให้
+    const woken = t.post("/api/wake", { session_id: "cli1", cwd: t.repo, hook_event_name: "PostToolBatch" }).then((r) => r.json() as any);
+    await until(async () => (await t.state()).terminals.sessions[0].linked);
+    const spare = await (await t.post("/api/wake", { session_id: "cli1", cwd: t.repo, hook_event_name: "PostToolBatch" })).json();
+    expect(spare).toEqual({ message: null, done: true });
+    const res = await t.post("/api/tasks/assign", { taskId: t.task().id, sessionId: "cli1" });
+    expect(res.status).toBe(200);
+    expect((await woken).message).toContain("งานจาก backlog");
+    expect(t.task()).toMatchObject({ status: "running", session: "cli1" });
+  } finally {
+    t.s.stop();
+  }
+});
