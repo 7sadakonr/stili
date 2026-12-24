@@ -46,3 +46,15 @@ test("questions, MCP tools and requests too long to read always go to the user",
     expect(await run(tool, input)).toMatchObject({ behavior: "ask" });
   expect(asked).toEqual([]);
 });
+
+test("a command writing to /dev/stdout never throws: it once took the whole server down", async () => {
+  const { inside } = await import("../src/policy");
+  const { assess } = await import("../src/permission");
+  const { repo } = sandbox();
+  expect(inside(repo, "/dev/stdout")).toBe(false);
+  const ctx = { root: repo, canEdit: true, place: "worktree" as const, uploads: repo };
+  for (const command of ["bun test > /dev/stdout", "echo hi | tee /dev/stderr"]) {
+    const r = await assess({ tool: "Bash", input: { command }, ctx, title: "t", agent: "a" }, async () => '{"decision":"ask","reason":"x"}');
+    expect(r.behavior).not.toBe("deny");
+  }
+});

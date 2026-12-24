@@ -121,7 +121,8 @@ export class ClaudeAgent implements AgentLike {
     }
     if (m.type === "control_request" && m.request?.subtype === "can_use_tool") {
       const { tool_name, input } = m.request;
-      this.o.onTool({ tool: tool_name, input }).then((response) =>
+      // ตรวจสิทธิ์ล้มต้องไม่พา server ปิด ปฏิเสธคำขอนั้นแทน
+      this.o.onTool({ tool: tool_name, input }).catch((e) => ({ behavior: "deny" as const, message: `ตรวจสิทธิ์ไม่สำเร็จ: ${(e as Error).message}` })).then((response) =>
         this.send({ type: "control_response", response: { subtype: "success", request_id: m.request_id, response } }),
       );
       return;
