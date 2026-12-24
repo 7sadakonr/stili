@@ -1,13 +1,13 @@
 // งานที่ claude ใน terminal ทำ: มันเป็น Orchestrator และแตก subagent ให้คุณดู ส่วน stili ตรวจ commit และเปิด PR
-import { openCard, openFound } from "./cards";
+import { openFound } from "./cards";
 import { PLAN_FORMAT, planPath, REVIEWER, WORKER } from "./gate";
 import { settleCard } from "./batch";
 import * as git from "./git";
 import { blockedCommand } from "./guard";
-import { extras, GOAL, INTERVIEW, WAIT, WAIT_RULE } from "./prompts";
+import { extras, INTERVIEW, WAIT, WAIT_RULE } from "./prompts";
 import { runShell, type Deps } from "./runner";
 import * as store from "./store";
-import { ordered, parseVerdict, WORKER_ROLES } from "./verdict";
+import { parseVerdict, WORKER_ROLES } from "./verdict";
 import { decide, rejoin } from "./waiting";
 
 const MAX_CHECKS = 3;
@@ -41,7 +41,6 @@ const loose = () => `- คุณคือ Orchestrator: อ่านโค้ด
 /** ข้อความแรกที่ส่งเข้า terminal */
 export function brief(p: store.Project, t: store.Task): string {
   if (t.adopted) return t.body;
-  if (t.mode === "goal") return `งาน ${store.taskKey(p, t)}: ${t.title}\n\n${t.body}${extras(t)}\n\nทำในโฟลเดอร์ ${t.ws?.dir ?? p.path} ห้ามแก้ไฟล์\n\n${GOAL}`;
   return `งาน ${store.taskKey(p, t)}: ${t.title}
 
 ${t.body}${extras(t)}
@@ -49,13 +48,11 @@ ${t.body}${extras(t)}
 # วิธีทำ
 - ${where(t.ws)}
 - อย่าใช้ arctri spawn/worktree/merge ในงานนี้ stili เปิด worktree และรวมงานให้เอง
-${t.orchestrated && !t.syncing ? orchestrate(t.ws?.dir ?? p.path) : loose()}${t.mode === "plan" ? PLAN_ONLY : ""}${t.interview ? `\n- ${INTERVIEW}` : ""}
+${t.orchestrated && !t.syncing ? orchestrate(t.ws?.dir ?? p.path) : loose()}${t.interview ? `\n- ${INTERVIEW}` : ""}
 - เรื่องที่เดาได้ให้เดาแล้วบอกใน summary
 
 ${ending}`;
 }
-
-const PLAN_ONLY = `\n- โหมดวางแผน: เขียนแผนลง plan.json แล้วจบด้วย {"action":"done","title":"แผน","summary":"สรุปแผน"} ห้ามสร้าง worker หรือแก้ไฟล์จนกว่าผู้ใช้จะอนุมัติ`;
 
 /** คำสั่งงานให้ session ที่ยังไม่เคยเห็นการ์ดใบนี้ ซึ่งเคยเริ่มไปแล้ว */
 export function resume(p: store.Project, t: store.Task, more: string): string {
@@ -98,18 +95,6 @@ export async function settle(ctx: Context, task: store.Task, last: string): Prom
   const v = parseVerdict(last);
   const summary = (result: string) => ({ doing: "-", result: result || "(ไม่มีข้อความ)", failed: "-" });
   if (v && v.action !== "wait" && task.waitErrors) move({ waitErrors: undefined });
-  if (task.mode === "goal" && v?.action === "cards") {
-    const ids = new Map<string, string>();
-    if (!still()) return;
-    for (const c of ordered(v.cards)!) ids.set(c.id, openCard(p, task, c, "goal", c.after.map((a) => ids.get(a)!)).id);
-    move({ status: "closed", reason: `แตกเป็น ${v.cards.length} การ์ดแล้ว`, followup: undefined, awaiting: undefined });
-    return;
-  }
-  if (task.mode === "plan" && (v?.action === "done" || v?.action === "plan") && store.findTask(task.id)?.steps?.length) {
-    move({ status: "escalated", awaiting: "plan", summary: summary(last), reason: "แผนพร้อมแล้ว กด \"ทำตามแผน\" เพื่อเริ่ม หรือส่งข้อความให้แก้แผน" });
-    ctx.notify(`แผนพร้อม: ${task.title}`);
-    return;
-  }
   if (v?.action === "needs_info") return stuck(`ต้องการข้อมูลเพิ่ม (ตอบในช่องข้อความ)\n${v.questions.map((q) => `- ${q}`).join("\n")}`, "cli");
   if (v?.action === "escalate") return stuck(v.reason, "cli");
   if (v?.action !== "done" && v?.action !== "wait") {

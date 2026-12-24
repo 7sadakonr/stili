@@ -1,6 +1,6 @@
 // งานที่ AI จัดทีมเอง: Advisor แบ่งงาน → worker ทำใน worktree ของตัวเอง → ตรวจ → รวม → PR
 import { existsSync } from "node:fs";
-import { openCard, openFound } from "./cards";
+import { openFound } from "./cards";
 import { settleCard } from "./batch";
 import * as git from "./git";
 import { blockedCommand } from "./guard";
@@ -11,7 +11,7 @@ import { CONTINUE, Run, type Work } from "./runner";
 import type { Step } from "./store";
 import { worker, type Member } from "./teams";
 import { decide, rejoin } from "./waiting";
-import { ordered, parseReview, parseVerdict, type Card, type Found, type Verdict } from "./verdict";
+import { parseReview, parseVerdict, type Found, type Verdict } from "./verdict";
 
 const MAX_TURNS = 10;
 const NOTHING = "ไม่มีอะไรต้อง merge อ่านคำตอบแล้วกดปิดงาน";
@@ -42,7 +42,7 @@ export class Flow extends Run {
     return this.task.steps?.find((s) => s.id === id)?.ws?.dir ?? this.ws!.dir;
   }
   protected override systemOf(m: Member): string {
-    return m.lead ? advisorSystem(m, this.task.place, this.task.mode, store.teamSize()) : super.systemOf(m);
+    return m.lead ? advisorSystem(m, this.task.place, store.teamSize()) : super.systemOf(m);
   }
 
   override say(id: string, text: string) {
@@ -80,28 +80,23 @@ export class Flow extends Run {
         if (v?.action === "escalate") return this.finish("escalated", { reason: v.reason });
         if (v?.action === "needs_info")
           return this.finish("escalated", { reason: `ต้องการข้อมูลเพิ่ม (ตอบในช่องข้อความ)\n${v.questions.map((q) => `- ${q}`).join("\n")}` });
-        const goal = this.task.mode === "goal";
-        if (v?.action === "wait" && !goal) {
+        if (v?.action === "wait") {
           prompt = await this.hold(v);
           if (prompt === null) return;
           continue;
         }
         if (v && this.task.waitErrors) this.update({ waitErrors: undefined });
-        if (v?.action === "cards" && goal) return this.openCards(v.cards);
-        if (v?.action === "done" && !goal) {
+        if (v?.action === "done") {
           prompt = await this.close(v);
           if (prompt === null) return;
           continue;
         }
-        if (v?.action !== "assign" || goal) {
+        if (v?.action !== "assign") {
           if (++bad > 2) return this.finish("escalated", { reason: "Orchestrator ตอบผิดรูปแบบ" });
-          prompt = goal ? "จบคำตอบด้วยบล็อก ```json แบบ cards (ไม่เกิน 12 ใบ ห้ามรอกันเป็นวง), needs_info หรือ escalate"
-            : "อ่านคำสั่งไม่ได้ จบคำตอบด้วยบล็อก ```json แบบ assign, needs_info, wait, done หรือ escalate (assign ต้องมีไม่เกิน 8 งาน และห้ามรอกันเป็นวง, wait ต้องมีรหัสการ์ดใน for และ reason)";
+          prompt = "อ่านคำสั่งไม่ได้ จบคำตอบด้วยบล็อก ```json แบบ assign, needs_info, wait, done หรือ escalate (assign ต้องมีไม่เกิน 8 งาน และห้ามรอกันเป็นวง, wait ต้องมีรหัสการ์ดใน for และ reason)";
           continue;
         }
         await this.assign(v);
-        if (this.task.mode === "plan" && !store.config().unattended)
-          return this.finish("escalated", { awaiting: "plan", reason: "แผนพร้อมแล้ว กด \"ทำตามแผน\" เพื่อเริ่ม หรือส่งข้อความให้แก้แผน" });
       }
       const failed = await this.execute();
       if (failed) return this.finish("escalated", { reason: failed });
@@ -129,14 +124,6 @@ export class Flow extends Run {
     this.ws = r.ws;
     this.update({ ws: r.ws });
     return r.text;
-  }
-
-  /** เป้าหมายใหญ่: เปิดการ์ดตามลำดับ แล้วปิดการ์ดเป้าหมาย */
-  private openCards(cards: Card[]) {
-    const ids = new Map<string, string>();
-    for (const c of ordered(cards)!) ids.set(c.id, openCard(this.project, this.task, c, "goal", c.after.map((a) => ids.get(a)!)).id);
-    this.note(`เปิดการ์ด ${cards.length} ใบ: ${cards.map((c) => c.title).join(", ")}`);
-    this.finish("closed", { reason: `แตกเป็น ${cards.length} การ์ดแล้ว` });
   }
 
   private openFound(found?: Found[]) {

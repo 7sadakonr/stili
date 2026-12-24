@@ -7,56 +7,21 @@
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<nav id="side">
-  <b>stili</b>
-  <div class="tabs">
-    <button id="tabTasks" class="tab">บอร์ด</button>
-    <button id="tabTerm" class="tab">Terminal</button>
-  </div>
-  <div id="projects"></div>
-  <label id="teamSizeRow" class="m">ลูกทีมทำพร้อมกันสูงสุด<select id="teamSize"></select></label>
-  <label id="permissionRow" class="m">Permission agent ใช้ model<select id="permissionModel"></select></label>
-  <label class="m" title="ไม่รอคำตอบ การ์ดที่ติดจะลองใหม่เอง 2 ครั้ง แล้วจดสิ่งที่ตัดสินใจไว้ใน PR"><input type="checkbox" id="unattended"> ทำเองจนได้ PR</label>
-  <label class="m" title="ไม่ถามสิทธิ์ บล็อกเฉพาะคำสั่งที่กฎห้าม ส่วน MCP และคำถามยังถามคุณ"><input type="checkbox" id="allowAll"> อนุญาตทั้งหมด ไม่ต้องถาม</label>
-  <button id="addProject">+ เพิ่มโฟลเดอร์</button>
-</nav>
-<div id="content">
 <header>
-  <div>
-    <h1 id="title"></h1>
-    <span id="path" class="m"></span>
-  </div>
+  <h1>stili</h1>
+  <nav id="projects" aria-label="โปรเจกต์"></nav>
   <span class="sp"></span>
-  <span id="tally" class="m"></span>
-  <input id="search" type="search" placeholder="ค้นหาการ์ด  /" aria-label="ค้นหาการ์ด" autocomplete="off">
-  <label id="autoPickRow" class="m" hidden><input type="checkbox" id="autoPick"> AI หยิบจาก Backlog เอง</label>
-  <label id="batchingRow" class="m" hidden><input type="checkbox" id="batching"> รวมงานเป็น PR เดียว</label>
-  <label id="keepUpRow" class="m" hidden><input type="checkbox" id="keepUp"> ตามแก้ PR ให้เข้ากับ main</label>
-  <button id="keys" type="button" title="ปุ่มลัด (?)" aria-label="ปุ่มลัด">?</button>
-  <button id="addTask" class="pri" title="กด C">+ งานใหม่</button>
+  <button type="button" id="manage">ทีม</button>
 </header>
 <div id="error" role="alert" hidden></div>
-
-<main id="tasks">
+<main>
   <div id="main">
     <div id="batch" hidden></div>
-    <div id="terms" hidden></div>
     <div id="board"></div>
     <form id="composer">
-      <div id="menu" role="listbox" aria-label="ตัวเลือก" hidden></div>
-      <div id="cchips" class="chips"></div>
-      <textarea id="ctext" rows="2" aria-label="สั่งงานใหม่" placeholder="พิมพ์งาน แล้วกด Enter · @ อ้างไฟล์ · / เรียก skill · วางหรือลากรูปมาใส่ได้"></textarea>
-      <div class="tools">
-        <button type="button" id="cattach">แนบ</button>
-        <span id="follow" class="tag" hidden></span>
-        <select id="cproject" aria-label="โปรเจกต์"></select>
-        <select id="cmode" aria-label="โหมด"><option value="do">ทำเลย</option><option value="plan">วางแผนอย่างเดียว</option><option value="goal">แตกเป็นหลายการ์ด</option></select>
-        <select id="cwho" aria-label="ให้ใครทำ"></select>
-        <select id="cmodel" aria-label="model ของ Orchestrator"><option value="">model ตามค่าเริ่มต้น</option><option>opus</option><option>sonnet</option><option>haiku</option></select>
-        <span class="sp"></span>
-        <button type="button" id="cbacklog">ลง Backlog</button>
-        <button class="pri">ส่ง</button>
-      </div>
+      <select id="cproject" aria-label="โปรเจกต์"></select>
+      <textarea id="ctext" rows="1" aria-label="สั่งงานใหม่" placeholder="พิมพ์งานแล้วกด Enter"></textarea>
+      <button class="pri">ส่ง</button>
     </form>
   </div>
   <aside id="panel" aria-label="รายละเอียดงาน" hidden>
@@ -64,82 +29,14 @@
       <div id="head"></div>
       <button type="button" id="closePanel" aria-label="ปิดแผง" title="ปิดแผง (Esc)">×</button>
     </div>
-    <div id="questions"></div>
-    <div id="ptabs">
-      <button type="button" id="ptSummary" class="tab">สรุป</button>
-      <button type="button" id="ptSteps" class="tab">งานย่อย</button>
-      <button type="button" id="ptLog" class="tab">คำสั่ง</button>
-    </div>
-    <section id="paneSummary" aria-label="สรุป">
-      <div id="actions"></div>
-      <div id="summary"></div>
-      <div id="info"></div>
-    </section>
-    <section id="paneSteps" aria-label="งานย่อย" hidden>
-      <div id="steps"></div>
-    </section>
-    <section id="paneLog" aria-label="คำสั่ง" hidden>
-      <div id="members"></div>
-      <div id="permits"></div>
-    </section>
-    <div id="panelFoot">
-      <p id="hint" class="warn" role="status" hidden></p>
-      <div id="mchips" class="chips"></div>
-      <form id="say" hidden>
-        <select id="to" aria-label="ส่งถึง"></select>
-        <input id="msg" aria-label="ข้อความ" required autocomplete="off">
-        <button type="button" id="mattach">แนบ</button>
-        <button class="pri">ส่ง</button>
-      </form>
-    </div>
+    <div id="actions"></div>
+    <div id="detail"></div>
+    <form id="say">
+      <input id="msg" aria-label="สั่งต่อ" placeholder="สั่งต่อ แล้วกด Enter" required autocomplete="off">
+      <button class="pri">ส่ง</button>
+    </form>
   </aside>
 </main>
-
-<main id="terminals" hidden>
-  <p class="m">session ของ Claude Code ที่เปิดอยู่ในเครื่องนี้ session ที่ "รับได้ทันที" จะถูกปลุกเมื่อคุณส่งข้อความ ตัวอื่นได้รับตอนทำงานขั้นถัดไป</p>
-  <div id="sessions"></div>
-</main>
-
-</div>
-
-<dialog id="taskDialog">
-  <form method="dialog">
-    <h2>งานใหม่</h2>
-    <label id="taskProjectRow">โปรเจกต์<select id="taskProject" required></select></label>
-    <label>ชื่องาน<input id="taskTitle" required autofocus></label>
-    <label>รายละเอียด<textarea id="taskBody" rows="6" placeholder="ยิ่งบอกชัดว่าเสร็จแล้วต้องเป็นอย่างไร AI ยิ่งทำได้ตรง"></textarea></label>
-    <div class="cols">
-      <label>ความสำคัญ<select id="taskPriority"><option value="1">ด่วน</option><option value="2">สูง</option><option value="3" selected>ปกติ</option><option value="4">ต่ำ</option></select></label>
-      <label>รองานนี้เสร็จก่อน<select id="taskBlocker"></select></label>
-    </div>
-    <label>ให้ใครทำ<select id="taskTeam"></select></label>
-    <div id="dchips" class="chips"></div>
-    <div class="row"><button type="button" id="dattach">แนบรูปหรือไฟล์</button></div>
-    <details id="teamOnly">
-      <summary>เพิ่มเติม</summary>
-      <button type="button" id="manage">จัดการทีมที่บันทึกไว้</button>
-      <fieldset>
-        <legend>ทำที่</legend>
-        <label class="inline"><input type="radio" name="place" value="worktree" id="placeTree" checked> worktree แยก</label>
-        <label class="inline"><input type="radio" name="place" value="folder" id="placeFolder"> โฟลเดอร์จริง</label>
-      </fieldset>
-      <label class="inline"><input type="checkbox" id="taskInterview"> ถามก่อนเริ่ม ถ้างานยังกำกวม</label>
-    </details>
-    <menu>
-      <button value="cancel" formnovalidate>ยกเลิก</button>
-      <button value="backlog">เก็บไว้ก่อน</button>
-      <button value="ok" class="pri">ให้ AI ทำเลย</button>
-    </menu>
-  </form>
-</dialog>
-
-<dialog id="projectDialog">
-  <form method="dialog">
-    <h2>เพิ่มโปรเจกต์</h2>
-    <label>path ของโฟลเดอร์ในเครื่องนี้<input id="folder" required placeholder="/Users/you/code/app"></label>
-    <menu><button value="cancel" formnovalidate>ยกเลิก</button><button value="ok" class="pri">เพิ่ม</button></menu>
-  </form>
-</dialog>
 
 <dialog id="teamDialog">
   <form id="teamForm">
@@ -167,8 +64,6 @@
   </form>
   <datalist id="models"><option value="opus"></option><option value="sonnet"></option><option value="haiku"></option></datalist>
 </dialog>
-<dialog id="pickDialog" aria-labelledby="pickTitle"><h2 id="pickTitle"></h2><div id="pickList"></div></dialog>
-<input type="file" id="picker" multiple hidden>
 <script src="/app.js"></script>
 </body>
 </html>

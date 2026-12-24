@@ -2,21 +2,19 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as arctri from "./arctri";
 import * as cli from "./cli";
-import * as context from "./context";
 import { Flow } from "./flow";
 import * as batch from "./batch";
 import * as git from "./git";
 import { gate, REVIEWER, stepOf, WORKER, type Job } from "./gate";
 import { assess, what } from "./permission";
-import { extras } from "./prompts";
 import { CONTINUE, Run, SHUTDOWN, type Deps } from "./runner";
 import { Terminals, type Sub } from "./sessions";
 import * as store from "./store";
 import * as sync from "./sync";
 import { summarize } from "./summarizer";
 import * as teams from "./teams";
-import { MODELS, parseReview } from "./verdict";
-import { blockers, rejoin } from "./waiting";
+import { parseReview } from "./verdict";
+import { rejoin } from "./waiting";
 
 const WEB = join(import.meta.dir, "..", "web");
 const FILES: Record<string, string> = { "/": "index.html", "/app.js": "app.js", "/style.css": "style.css" };
@@ -112,13 +110,15 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       const tool = String(input.tool_name);
       const name = agentName(agent, terminals.agents(sid));
       const p = store.project(job.task.projectId)!;
-      const ctx = { root: job.root, canEdit: true, place: job.task.place, uploads: join(store.stiliDir(p), "uploads") };
+      const ctx = { root: job.root, canEdit: true, place: job.task.place };
       const r = await assess({ tool, input: input.tool_input, ctx, title: job.task.title, agent: name }, opts.deps?.judge);
       const record = { agent: name, tool, what: what(tool, input.tool_input), reason: r.reason };
       if (r.behavior !== "ask") permit(job.task.id, { ...record, behavior: r.behavior, by: r.by });
       return { ...r, answered: (allow) => permit(job.task.id, { ...record, behavior: allow ? "allow" : "deny", by: "you" }) };
     },
-    prompted: (sid, text) => {
+    prompted: (sid, text, cwd) => {
+      const goal = /^\s*\/stili:goal\s+([\s\S]+)/.exec(text)?.[1]?.trim();
+      if (goal) return startGoal(sid, cwd, goal);
       if (cliTasks(sid, "running").some((t) => !t.adopted)) return;
       const card = adoptedCard(sid);
       if (!card || card.status === "queued") return;
@@ -126,7 +126,8 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       changed();
     },
     worked: (sid, cwd, prompt) => {
-      if (cliTasks(sid, "running").length || adoptedCard(sid) || !cwd) return;
+      // การ์ดเป้าหมายที่รอส่งเข้าแชตนี้อยู่ ไม่ต้องเปิดการ์ดซ้อน
+      if (cliTasks(sid, "running").length || cliTasks(sid, "queued").length || adoptedCard(sid) || !cwd) return;
       const root = store.repoRoot(cwd) ?? cwd;
       const p = store.projects().find((p) => p.path === root);
       if (!p) return;
@@ -167,6 +168,18 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
   const GONE = "terminal ถูกปิดก่อนจบรอบ";
 
   /** การ์ดของงานที่พิมพ์ใน terminal ที่ยังไม่ปิด คำสั่งต่อของ session เดิมต่อท้ายใบนี้ */
+  /** `/stili:goal …`: การ์ดที่แชตเดิมรับไปวนทำจนถึงเป้าหมายแล้วเปิด PR */
+  function startGoal(sid: string, cwd: string, goal: string) {
+    let p: store.Project;
+    try { p = store.addProject(store.repoRoot(cwd) ?? cwd, { gitOnly: true }); }
+    catch (e) { return console.error(`/stili:goal ใช้ได้ในโฟลเดอร์ git: ${(e as Error).message}`); }
+    store.addTask(p, {
+      title: goal.split("\n")[0]!.slice(0, 80), body: `เป้าหมาย: ${goal}\n\nทำจนถึงเป้าหมายนี้จริง ตรวจด้วยการรันและอ่านผลก่อนสรุปว่าเสร็จ`,
+      source: "cli", team: teams.autoTeam(), auto: true, session: sid, goal: true, openedBy: { kind: "terminal" },
+    });
+    changed();
+  }
+
   const adoptedCard = (sid: string) => store.allTasks().filter((t) => t.adopted && t.session === sid && t.status !== "closed").at(-1);
   function finishAdopted(t: store.Task, last: string, reason?: string) {
     store.updateTask(t.id, { status: "done", reason, summary: last ? { doing: "-", result: last.slice(-4000), failed: "-" } : t.summary });
@@ -285,7 +298,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       }
       now.ws = ws;
       // session ที่ยังไม่ reload plugin ใช้คำสั่งงานแบบเดิม
-      now.orchestrated = terminals.orchestrates(sid) && now.mode !== "goal";
+      now.orchestrated = terminals.orchestrates(sid);
       terminals.reset(sid);
       // ตัวใหม่ที่รับงานต่อต้องได้คำสั่งเต็ม ตัวเดิมได้แค่ข้อความต่อ
       const same = now.adopted || now.seenBy === sid;
@@ -364,7 +377,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
   /** งานของทีม AI ไปให้ claude ใน terminal ที่ว่าง แบบ tabs ไปเฉพาะแท็บคนงาน แบบอื่นรับเฉพาะงานใหม่ */
   function route(t: store.Task): string | undefined {
     if (!t.auto || t.background) return;
-    if (!tabs() && (t.mode !== "do" && t.mode !== undefined || t.interview || t.place !== "worktree" || t.wait || t.followup || Object.keys(t.sessions).length || t.steps?.length)) return;
+    if (!tabs() && (t.interview || t.place !== "worktree" || t.wait || t.followup || Object.keys(t.sessions).length || t.steps?.length)) return;
     const p = store.project(t.projectId)!;
     // โฟลเดอร์จริงแก้ได้ทีละงาน
     if (t.place === "folder" && store.tasks(p).some((o) => o.status === "running" && o.place === "folder" && !o.adopted)) return;
@@ -435,7 +448,6 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     if (!store.config().unattended) return;
     for (const t of store.allTasks()) {
       if (t.status !== "escalated" || t.adopted || t.manual || live.has(t.id) || updating.has(t.id) || settling.has(t.id)) continue;
-      if (t.awaiting === "plan") { void move(t, "queued", undefined); continue; }
       if ((t.retries ?? 0) >= MAX_RETRIES) continue;
       const reason = (t.reason ?? "ไม่ทราบสาเหตุ").replace(/\s+/g, " ").slice(0, 300);
       const text = `${RETRY}\n\n# ที่ติดอยู่\n${t.reason ?? reason}`;
@@ -478,7 +490,8 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
         if (!terminals.loaded) continue;
         store.updateTask(t.id, background(t));
         changed();
-      } else if (!t.wait && t.routed && (!open.has(sid) || (!t.followup && !delivering.has(sid) && !terminals.ready(sid)))) store.updateTask(t.id, unassigned(t));
+      } else if (t.goal && !open.has(sid) && terminals.loaded) store.updateTask(t.id, { ...unassigned(t), goal: false });
+      else if (!t.wait && t.routed && (!open.has(sid) || (!t.followup && !delivering.has(sid) && !terminals.ready(sid)))) store.updateTask(t.id, unassigned(t));
       else deliver(t);
     }
     for (let task of ready.filter((t) => !t.session).sort(queueOrder)) {
@@ -713,18 +726,13 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     }
     const starting = !same && (to === "queued" || to === "running");
     if (starting && task.status !== "running") {
-      if (task.awaiting === "plan") {
-        store.updateTask(task.id, { mode: "do", awaiting: undefined });
-        task = store.findTask(task.id)!;
-      } else if (["done", "pr", "closed", "escalated"].includes(task.status)) {
+      if (["done", "pr", "closed", "escalated"].includes(task.status)) {
         // ทำต่อจากงานที่จบหรือถามค้างไว้ ต้องมีคำสั่งจากคน
         const merged = task.status === "closed" && task.place === "worktree"
           && (await (opts.deps?.merged ?? git.merged)(p, task).catch(() => "open" as const)) === "merged";
         return json({ needsText: true, merged });
       }
     }
-    // อนุมัติแผนของ claude ใน terminal: ให้ตัวเดิมทำต่อ งานย่อยบนการ์ดคงไว้
-    const approved = starting && !!task.session && task.mode === "do" && !!task.steps?.length && task.status === "escalated";
     if (!same) {
       if (to !== "running") await halt(task);
       task = store.findTask(task.id)!;
@@ -735,10 +743,8 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     list.splice(at < 0 ? list.length : at, 0, task);
     if (!same) {
       const patch: Partial<store.Task> = { status: to === "running" ? "queued" : to === "done" && task.prUrl ? "pr" : to, reason: undefined, waitUntil: undefined, hold: false, startNow: false, awaiting: undefined };
-      // ลากแผนที่ทำไว้แล้วมาเริ่ม ถือว่าอนุมัติแผน
-      if (starting) Object.assign(patch, resumption(task), { startNow: to === "running", manual: false }, task.mode === "plan" && task.steps?.length ? { mode: "do" } : {});
+      if (starting) Object.assign(patch, resumption(task), { startNow: to === "running", manual: false });
       else patch.manual = true;
-      if (approved) patch.followup = { member: "cli", text: "แผนได้รับอนุมัติแล้ว สร้าง worker ตามแผนได้เลย" };
       if (to === "backlog") Object.assign(patch, { hold: true, backlogAt: Date.now() }, task.routed ? unassigned(task) : {});
       if (to === "stopped") patch.reason = "ผู้ใช้ย้ายมารอ";
       if (to === "done") patch.reason = "ย้ายมารีวิวเอง";
@@ -770,78 +776,24 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       return json(await terminals.wake(sid, String(body.cwd ?? ""), signal, opts.wakeHoldMs ?? 240_000, body.hook_event_name,
         { orchestrates: body.orchestrates, worker: body.worker, arctri: arctri.valid(body.arctri) }));
     }
-    if (path === "/api/term/message") {
-      const text = String(body.text ?? "").trim();
-      if (!text) return json({ error: "ข้อความว่าง" }, 400);
-      terminals.say(String(body.sessionId), text.slice(0, 4000));
-      return json({ ok: true });
-    }
-    if (path === "/api/term/stop") {
-      stopTerminal(String(body.sessionId));
-      return ok();
-    }
-    if (path === "/api/term/accept") {
-      store.setAccepts(String(body.sessionId), !!body.accepts);
-      tick();
-      return ok();
-    }
     if (path === "/api/term/answer")
       return terminals.answer(String(body.id), body) ? json({ ok: true }) : json({ error: "คำถามนี้ปิดแล้ว" }, 404);
-    if (path === "/api/batch/publish") {
-      const p = store.project(String(body.projectId));
-      if (!p?.batch || !batch.joined(p, p.batch).length) return json({ error: "ยังไม่มีการ์ดที่รวมแล้ว" }, 409);
-      if (collecting.has(p.id)) return json({ error: "กำลังรวมงานอยู่ ลองใหม่อีกครู่" }, 409);
-      collecting.add(p.id);
-      try { await publishBatch(p); } finally { collecting.delete(p.id); }
-      const error = store.project(p.id)!.batch?.error;
-      return error ? json({ error }, 409) : ok();
-    }
-    if (path === "/api/projects") { store.addProject(String(body.path)); return ok(); }
     if (path === "/api/teams") { const t = teams.saveTeam(body); changed(); return json(t); }
     if (path === "/api/teams/delete") { teams.deleteTeam(String(body.id)); return ok(); }
     if (path === "/api/tasks") {
       // skill /stili:add ใน terminal ส่ง path ของโฟลเดอร์มาแทน id
       const root = typeof body.path === "string" ? store.repoRoot(body.path) ?? body.path : null;
       const p = root ? store.addProject(root) : store.project(body.projectId);
-      const session = body.sessionId ? String(body.sessionId) : undefined;
-      const auto = !body.teamId && !session;
-      const model = MODELS.includes(body.model) ? body.model as string : undefined;
-      const team = session ? teams.cliTeam() : auto ? teams.autoTeam(model) : teams.team(String(body.teamId));
+      const auto = !body.teamId;
+      const team = auto ? teams.autoTeam() : teams.team(String(body.teamId));
       if (!p || !team) return json({ error: "ไม่พบโปรเจกต์หรือทีม" }, 404);
-      if (session) {
-        const s = terminals.view().find((x) => x.sessionId === session);
-        if (!s || (store.repoRoot(s.cwd) ?? s.cwd) !== p.path) return json({ error: "ไม่พบ claude ตัวนั้นในโปรเจกต์นี้" }, 404);
-      }
-      let title = String(body.title ?? "");
-      let text = String(body.body ?? "");
-      if (body.followsId) {
-        const prior = store.tasks(p).find((t) => t.id === body.followsId);
-        if (!prior) return json({ error: "ไม่พบงานเดิม" }, 404);
-        text = `${text}\n\n(ต่อจาก ${store.taskKey(p, prior)}: ${prior.title}${prior.summary?.result ? `\nผลเดิม: ${prior.summary.result.slice(0, 1000)}` : ""})`.trim();
-      }
       const t = store.addTask(p, {
-        title, body: text, source: root ? "cli" : "web", team, interview: !!body.interview,
-        auto, session, background: !!body.background || (!!model && !tabs()), priority: body.priority, backlog: !!body.backlog, blockedBy: blockers(p, "", body.blockedBy),
-        place: body.place === "folder" ? "folder" : body.place === "worktree" ? "worktree" : undefined,
-        // โหมดวางแผนและแตกการ์ดใช้กับทีมที่ AI จัดเท่านั้น
-        mode: auto && ["plan", "goal"].includes(body.mode) ? body.mode : "do",
-        attachments: context.uploaded(p, body.attachments), skills: context.mentioned(p, `${title}\n${text}`),
+        title: String(body.title ?? ""), body: String(body.body ?? ""), source: root ? "cli" : "web", team, auto, backlog: !!body.backlog,
         openedBy: root ? { kind: "terminal" } : undefined,
       });
       tick();
       changed();
       return json({ ...t, key: store.taskKey(p, t) });
-    }
-    if (path === "/api/settings") {
-      if ("teamSize" in body) store.saveConfig({ teamSize: store.teamSize(body.teamSize) });
-      if ("permissionModel" in body && (MODELS as readonly string[]).includes(String(body.permissionModel))) store.saveConfig({ permissionModel: String(body.permissionModel) });
-      if ("allowAll" in body) store.saveConfig({ allowAll: body.allowAll === true });
-      if ("unattended" in body) store.saveConfig({ unattended: body.unattended === true });
-      if ("autoPick" in body) store.setAutoPick(String(body.projectId), !!body.autoPick);
-      if ("batching" in body) store.setBatching(String(body.projectId), !!body.batching);
-      if ("keepUp" in body) store.setKeepUp(String(body.projectId), !!body.keepUp);
-      tick();
-      return ok();
     }
     if (path === "/api/answer") {
       for (const l of live.values()) if (l.run.answer(String(body.id), body)) return json({ ok: true });
@@ -851,34 +803,6 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     const task = store.findTask(String(body.taskId ?? ""));
     if (!task) return json({ error: "ไม่พบงาน" }, 404);
     const run = live.get(task.id)?.run;
-    if (path === "/api/tasks/assign") {
-      const p = store.project(task.projectId)!;
-      const sid = String(body.sessionId);
-      const open = terminals.view();
-      const to = open.find((s) => s.sessionId === sid);
-      if (!to || (store.repoRoot(to.cwd) ?? to.cwd) !== p.path) return json({ error: "ไม่พบ claude ตัวนั้นในโปรเจกต์นี้" }, 404);
-      if (run || (task.status === "running" && open.some((s) => s.sessionId === task.session))) return json({ error: "งานกำลังทำอยู่ หยุดก่อนย้าย" }, 409);
-      if (task.status === "closed") return json({ error: "งานปิดแล้ว สร้างงานใหม่" }, 409);
-      // การ์ดที่เคยทำมาแล้วต้องเล่าให้ตัวใหม่ฟัง การ์ดใหม่ได้คำสั่งงานเต็ม
-      const started = task.adopted || !!task.ws || !!task.summary;
-      const text = `ทำงานนี้ต่อ: ${task.title}\n\n${task.body}${task.summary?.result ? `\n\nคำตอบล่าสุด:\n${task.summary.result.slice(-1500)}` : ""}`;
-      store.updateTask(task.id, {
-        status: "queued", session: sid, routed: false, followup: started ? { member: "cli", text } : undefined,
-        reason: undefined, waitUntil: undefined, hold: false, manual: false, awaiting: undefined, steps: undefined,
-      });
-      tick();
-      return ok();
-    }
-    if (path === "/api/tasks/update") {
-      const p = store.project(task.projectId)!;
-      const patch: Partial<store.Task> = {};
-      if ("priority" in body) patch.priority = store.priority(body.priority);
-      if ("hold" in body) Object.assign(patch, { hold: !!body.hold, backlogAt: Date.now() });
-      if ("blockedBy" in body) patch.blockedBy = blockers(p, task.id, body.blockedBy);
-      Object.assign(run?.task ?? {}, store.updateTask(task.id, patch));
-      tick();
-      return ok();
-    }
     if (path === "/api/tasks/move") {
       const to = String(body.to) as store.Status;
       if (!["backlog", "queued", "running", "stopped", "done", "closed"].includes(to)) return json({ error: "ไม่มีคอลัมน์นั้น" }, 400);
@@ -894,59 +818,22 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       }
       return ok();
     }
-    if (path === "/api/requeue") {
-      if (run) return json({ error: "งานกำลังรัน" }, 409);
-      store.updateTask(task.id, {
-        status: "queued", reason: undefined, sessions: {}, followup: undefined, waitUntil: undefined, plan: undefined,
-        steps: undefined, checks: undefined, setup: undefined, baseline: undefined, results: undefined,
-        hold: false, manual: false, awaiting: undefined, startNow: false,
-        wait: undefined, waited: undefined, waitErrors: undefined, retries: undefined, decided: undefined,
-        ...(task.routed ? { session: undefined, routed: false } : {}),
-        ...(task.auto ? { team: teams.autoTeam(task.team.members.find((m) => m.lead)?.model) } : {}),
-      });
-      tick();
-      return ok();
-    }
-    if (path === "/api/say" || path === "/api/interrupt") {
-      const member = task.session ? undefined : task.team.members.find((m) => m.id === body.member) ?? (body.member ? undefined : task.team.members.find((m) => m.lead));
-      if (!member && !task.session) return json({ error: "ไม่พบสมาชิก" }, 404);
-      if (path === "/api/interrupt") {
-        if (!run || !member) return json({ error: "งานไม่ได้รันอยู่" }, 409);
-        run.interrupt(member.id);
-        return ok();
-      }
+    if (path === "/api/say") {
       const typed = String(body.text ?? "").trim().slice(0, 20_000);
       if (!typed) return json({ error: "ข้อความว่าง" }, 400);
-      const p = store.project(task.projectId)!;
-      const text = `${typed}${extras({ ...task, attachments: context.uploaded(p, body.attachments), skills: context.mentioned(p, typed) })}`;
-      if (run) run.say(member!.id, text);
+      const lead = task.session ? "cli" : task.auto ? "advisor" : task.team.members.find((m) => m.lead)!.id;
+      if (run) run.say(task.team.members.find((m) => m.lead)!.id, typed);
       else if (task.session && task.status === "running") {
-        terminals.say(task.session, text);
-        if (task.adopted) store.updateTask(task.id, { body: `${task.body}\n\n${text}` });
+        terminals.say(task.session, typed);
+        if (task.adopted) store.updateTask(task.id, { body: `${task.body}\n\n${typed}` });
       }
       else if (task.status === "queued" || task.status === "backlog") return json({ error: "งานยังไม่เริ่ม" }, 409);
-      // ลากการ์ดที่เสร็จแล้วแต่ยังไม่ merge กลับมาทำต่อ
-      else if (task.status === "closed" && !body.reopen) return json({ error: "งานปิดแล้ว สร้างงานใหม่" }, 409);
+      else if (task.status === "closed") return json({ error: "งานปิดแล้ว สร้างงานใหม่" }, 409);
       else {
-        // งานจบแล้ว: เปิดต่อด้วย session เดิม งานที่ AI จัดทีมส่งให้ Orchestrator แบ่งงานใหม่เสมอ
-        const to = task.session ? "cli" : task.auto ? "advisor" : member!.id;
-        store.updateTask(task.id, { status: "queued", ...(task.adopted ? { body: `${task.body}\n\n${text}` } : {}), followup: { member: to, text }, retries: undefined, startNow: !!body.startNow, manual: false, hold: false, awaiting: undefined });
+        // งานจบแล้ว: เปิดต่อด้วย session เดิม
+        store.updateTask(task.id, { status: "queued", ...(task.adopted ? { body: `${task.body}\n\n${typed}` } : {}), followup: { member: lead, text: typed }, retries: undefined, manual: false, hold: false, awaiting: undefined });
         tick();
       }
-      return ok();
-    }
-    if (path === "/api/pr") {
-      const p = store.project(task.projectId);
-      if (run || !p) return json({ error: "งานกำลังรัน" }, 409);
-      if (task.place !== "worktree" || !task.ws?.branch) return json({ error: "งานนี้ไม่มี branch" }, 400);
-      if (!existsSync(task.ws.dir)) return json({ error: "ไม่พบ worktree ของงาน" }, 409);
-      if (store.batching(p) && !task.prUrl) {
-        store.updateTask(task.id, { ...(await batch.settleCard(p, task, task.ws, task.title, task.summary?.result ?? task.title)), manual: false });
-        tick();
-        return ok();
-      }
-      const url = await (opts.deps?.openPr ?? git.openPr)(task.ws, task, task.title, task.summary?.result ?? task.title);
-      store.updateTask(task.id, { status: "pr", prUrl: url, reason: undefined });
       return ok();
     }
     return json({ error: "not found" }, 404);
@@ -971,38 +858,12 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
 
       if (req.method === "POST") {
         const origin = req.headers.get("origin");
-        const upload = url.pathname === "/api/upload";
-        // สอง content-type นี้ เว็บอื่นส่งข้าม origin โดยไม่ preflight ไม่ได้
-        if ((origin && origin !== `http://${host}`) || !req.headers.get("content-type")?.startsWith(upload ? "application/octet-stream" : "application/json"))
+        // content-type นี้ เว็บอื่นส่งข้าม origin โดยไม่ preflight ไม่ได้
+        if ((origin && origin !== `http://${host}`) || !req.headers.get("content-type")?.startsWith("application/json"))
           return json({ error: "forbidden" }, 403);
-        if (upload) {
-          const p = store.project(url.searchParams.get("projectId") ?? "");
-          if (!p) return json({ error: "ไม่พบโปรเจกต์" }, 404);
-          if (Number(req.headers.get("content-length")) > context.MAX_UPLOAD) return json({ error: "ไฟล์ใหญ่เกิน 25 MB" }, 413);
-          try { return json(context.saveUpload(p, url.searchParams.get("name") ?? "", new Uint8Array(await req.arrayBuffer()))); }
-          catch (e) { return json({ error: (e as Error).message }, 400); }
-        }
         try { return await api(url.pathname, await req.json(), req.signal); } catch (e) { return json({ error: (e as Error).message }, 400); }
       }
       if (url.pathname === "/api/state") return json(state());
-      const at = store.project(url.searchParams.get("projectId") ?? "");
-      if (url.pathname === "/api/files") return json(at ? context.files(at, url.searchParams.get("q") ?? "") : []);
-      if (url.pathname === "/api/skills") return json(at ? context.skills(at).map(({ name, description }) => ({ name, description })) : []);
-      if (url.pathname === "/api/upload") {
-        const id = url.searchParams.get("id") ?? "";
-        const type = context.imageType(id);
-        try {
-          if (!at || !type) throw new Error();
-          return new Response(Bun.file(context.uploaded(at, [id])[0]!.path), { headers: { "content-type": type, "x-content-type-options": "nosniff", "content-security-policy": "default-src 'none'" } });
-        } catch { return new Response("not found", { status: 404 }); }
-      }
-      if (url.pathname === "/api/log") {
-        const t = store.findTask(url.searchParams.get("task") ?? "");
-        const p = t && store.project(t.projectId);
-        if (!t || !p) return json([]);
-        const f = join(store.stiliDir(p), "logs", `${t.id}.jsonl`);
-        return json(existsSync(f) ? readFileSync(f, "utf8").trim().split("\n").slice(-500).map((l) => JSON.parse(l)) : []);
-      }
       if (url.pathname === "/api/stream") {
         let me: ReadableStreamDefaultController;
         return new Response(

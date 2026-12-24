@@ -132,7 +132,7 @@ export class Run {
 
   private tool(m: Member, { tool, input }: ToolRequest): Promise<ToolReply> {
     const allowAll = this.task.team.allowAll !== false;
-    const ctx = { root: this.dirOf(m.id), canEdit: m.canEdit, place: this.task.place, allowAll, uploads: join(store.stiliDir(this.project), "uploads") };
+    const ctx = { root: this.dirOf(m.id), canEdit: m.canEdit, place: this.task.place, allowAll };
     // allow all: Permission agent ตัดสินแทน ส่วนคำถามถึงผู้ใช้ไปถึงคนเสมอ
     if (allowAll && tool !== "AskUserQuestion") return this.permit(m, tool, input, ctx);
     const d = decide(tool, input, ctx);

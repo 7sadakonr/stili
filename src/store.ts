@@ -10,9 +10,7 @@ export type Source = "web" | "cli";
 export type Place = "worktree" | "folder";
 export interface Summary { doing: string; result: string; failed: string }
 export interface Workspace { dir: string; branch?: string; base?: string; from?: string }
-export interface FileRef { name: string; path: string }
 /** do ทำเลย, plan วางแผนแล้วรอคุณ, goal แตกเป็นหลายการ์ด */
-export type Mode = "do" | "plan" | "goal";
 /** งานย่อยที่ Advisor แตกให้ worker หนึ่งตัว (id ตรงกับ id สมาชิกในทีม) */
 export interface Step {
   id: string; title: string; accept: string; instructions: string; after: string[];
@@ -71,11 +69,12 @@ export interface Task {
   baseline?: string[];
   /** ผลตรวจที่ server รันเอง ใส่ในเนื้อ PR */
   results?: string[];
-  mode?: Mode;
-  attachments?: FileRef[];
-  skills?: FileRef[];
+  /** เปิดด้วย /stili:goal */
+  goal?: boolean;
+  /** เริ่มทำรอบล่าสุดเมื่อไร (ms) */
+  startedAt?: number;
   /** ใครเปิดการ์ดนี้ ถ้าไม่ใช่คนกดจากหน้าเว็บ */
-  openedBy?: { kind: "goal" | "found" | "terminal"; task?: string };
+  openedBy?: { kind: "found" | "terminal"; task?: string };
   /** คนลากกลับมาเก็บ AI ไม่หยิบเอง */
   hold?: boolean;
   /** คนสั่งให้เริ่มทันที ไม่รอจำนวนงานสูงสุด */
@@ -83,7 +82,7 @@ export interface Task {
   /** คนย้ายการ์ดเอง ระบบไม่ย้ายต่อ */
   manual?: boolean;
   /** รออะไรอยู่ใน "รอคุณ" */
-  awaiting?: "plan" | "cli";
+  awaiting?: "cli";
   backlogAt?: number;
   /** ให้ทีมเบื้องหลังทำ ไม่ส่งเข้า terminal */
   background?: boolean;
@@ -151,11 +150,6 @@ export interface Config {
 }
 
 /** session ใน terminal ที่ผู้ใช้ปิดไม่ให้รับงานจากบอร์ด */
-export const closedSessions = () => readJson<string[]>(join(home(), "cli-off.json"), []);
-export function setAccepts(sessionId: string, accepts: boolean) {
-  const rest = closedSessions().filter((s) => s !== sessionId);
-  writeJson(join(home(), "cli-off.json"), accepts ? rest : [...rest, sessionId].slice(-100));
-}
 
 export const home = () => process.env.STILI_HOME ?? join(homedir(), ".stili");
 
@@ -174,7 +168,7 @@ export function writeJson(file: string, value: unknown) {
   renameSync(tmp, file);
 }
 
-const DEFAULTS: Config = { maxTasks: 4, compact: 400_000, summarizerModel: "haiku", advisorModel: "opus", workerModel: "sonnet", reviewerModel: "sonnet", teamSize: 3, permissionModel: "haiku", run: "auto", arctriTabs: 2, allowAll: false, unattended: false, batching: true, configDirs: [""], autoStart: true };
+const DEFAULTS: Config = { maxTasks: 4, compact: 400_000, summarizerModel: "haiku", advisorModel: "opus", workerModel: "sonnet", reviewerModel: "sonnet", teamSize: 3, permissionModel: "haiku", run: "tabs", arctriTabs: 2, allowAll: true, unattended: true, batching: true, configDirs: [""], autoStart: true };
 export function config(): Config {
   return { ...DEFAULTS, ...readJson<Partial<Config>>(join(home(), "config.json"), {}) };
 }
@@ -293,7 +287,7 @@ export const findTask = (tid: string) => allTasks().find((t) => t.id === tid);
 export interface NewTask {
   title: string; body?: string; source: Source; team: Team; place?: Place; interview?: boolean;
   auto?: boolean; priority?: number; blockedBy?: string[]; backlog?: boolean; session?: string;
-  mode?: Mode; attachments?: FileRef[]; skills?: FileRef[]; openedBy?: Task["openedBy"]; background?: boolean;
+  goal?: boolean; openedBy?: Task["openedBy"]; background?: boolean;
 }
 export function addTask(p: Project, input: NewTask): Task {
   const title = input.title?.trim();
@@ -306,7 +300,7 @@ export function addTask(p: Project, input: NewTask): Task {
     status: input.backlog ? "backlog" : "queued", round: 0, createdAt: Date.now(), sessions: {}, interview: !!input.interview,
     auto: !!input.auto, session: input.session, priority: priority(input.priority), order: Date.now(), blockedBy: input.blockedBy ?? [],
     num: Math.max(0, ...list.map((x) => x.num!)) + 1,
-    mode: input.mode ?? "do", attachments: input.attachments, skills: input.skills, openedBy: input.openedBy,
+    goal: input.goal, openedBy: input.openedBy,
     backlogAt: input.backlog ? Date.now() : undefined, background: input.background,
   };
   writeJson(tasksFile(p), [...list, t]);
@@ -318,7 +312,8 @@ export function updateTask(tid: string, patch: Partial<Task>): Task {
     const list = tasks(p);
     const i = list.findIndex((t) => t.id === tid);
     if (i < 0) continue;
-    list[i] = { ...list[i]!, ...patch };
+    const started = patch.status === "running" && list[i]!.status !== "running";
+    list[i] = { ...list[i]!, ...patch, ...(started ? { startedAt: Date.now() } : {}) };
     writeJson(tasksFile(p), list);
     return list[i]!;
   }

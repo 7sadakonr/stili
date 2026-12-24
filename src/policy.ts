@@ -43,7 +43,7 @@ export function safeCommand(command: string, place: Place = "worktree"): boolean
   });
 }
 
-export interface Context { root: string; canEdit: boolean; place: Place; allowAll?: boolean; uploads?: string }
+export interface Context { root: string; canEdit: boolean; place: Place; allowAll?: boolean }
 
 /** เหตุผลที่ปฏิเสธ หรือ null ใช้ตอน allow all */
 export function refusal(tool: string, input: any, ctx: Context): string | null {
@@ -64,7 +64,7 @@ export function decide(tool: string, input: any, ctx: Context): Decision {
   if (tool === "Bash") return safeCommand(String(input?.command ?? ""), ctx.place) ? "allow" : "ask";
   const path: unknown = input?.file_path ?? input?.notebook_path ?? input?.path;
   if (tool === "Read" || tool === "Grep" || tool === "Glob")
-    return path === undefined || inside(ctx.root, String(path)) || (tool === "Read" && ctx.uploads && inside(ctx.uploads, String(path))) ? "allow" : "ask";
+    return path === undefined || inside(ctx.root, String(path)) ? "allow" : "ask";
   if (tool === "Edit" || tool === "Write" || tool === "NotebookEdit") {
     if (!ctx.canEdit) return "deny";
     if (typeof path !== "string" || !inside(ctx.root, path)) return "ask";

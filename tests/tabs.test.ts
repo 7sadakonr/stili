@@ -44,17 +44,14 @@ test("tabs mode: a worker tab comes first; a busy one makes cards wait", async (
   const t = await setup(0);
   try {
     const { woken } = await t.link("w1");
-    await t.add({ model: "opus" });
+    await t.add();
     expect((await woken).message).toContain("stili:worker");
-    expect(t.task()).toMatchObject({ status: "running", session: "w1", seenBy: "w1", background: false });
+    expect(t.task()).toMatchObject({ status: "running", session: "w1", seenBy: "w1" });
     await t.add({ title: "ใบที่สอง" });
     await Bun.sleep(1300);
     expect(store.allTasks().find((x) => x.title === "ใบที่สอง")!.status).toBe("queued");
     expect(t.spawned).toEqual([]);
     expect((await t.state()).terminals.sessions.map((x: any) => [x.sessionId, x.worker]).sort()).toEqual([["own", false], ["w1", true]]);
-    // ทีมเบื้องหลังยังใช้ได้เมื่อเลือกเอง
-    await t.add({ title: "เบื้องหลัง", background: true });
-    await until(() => t.spawned.length > 0);
   } finally {
     t.close();
   }
@@ -81,38 +78,6 @@ test("tabs mode: work started in the background continues in a worker with the w
     const { woken } = await t.link("w1");
     const message = (await woken).message!;
     for (const part of ["เพิ่มตะกร้า", "งานนี้เคยเริ่มแล้ว", "ทำ add แล้ว", "ทำ remove ต่อ"]) expect(message).toContain(part);
-  } finally {
-    t.close();
-  }
-});
-
-test("tabs mode: plan waits for approval in the same worker, goal opens cards", async () => {
-  const t = await setup();
-  try {
-    const first = await t.link("w1");
-    await t.add({ mode: "plan" });
-    expect((await first.woken).message).toContain("โหมดวางแผน");
-    const dir = t.task().ws!.dir;
-    const step = { id: "w1", title: "API", instructions: "ทำ", accept: "ผ่าน", role: "coder", model: "sonnet", after: [] };
-    await t.hook("w1", "PreToolUse", { tool_name: "Write", tool_input: { file_path: join(dir, ".stili", "plan.json"), content: JSON.stringify({ action: "assign", tasks: [step] }) } });
-    const denied = await t.hook("w1", "PreToolUse", { tool_name: "Agent", tool_input: { subagent_type: "stili:worker", description: "w1 API" } });
-    expect(denied.hookSpecificOutput.permissionDecisionReason).toContain("โหมดวางแผน");
-    const second = t.link("w1");
-    await t.hook("w1", "Stop", { last_assistant_message: block({ action: "done", title: "แผน", summary: "หนึ่งงาน" }), background_tasks: [] });
-    await until(() => t.task().awaiting === "plan");
-    const { woken } = await second;
-    await t.post("/api/tasks/move", { taskId: t.task().id, to: "queued" });
-    expect((await woken).message).toContain("แผนได้รับอนุมัติ");
-    expect(t.task()).toMatchObject({ mode: "do", status: "running" });
-    expect(t.task().steps!.map((x) => x.id)).toEqual(["w1"]);
-    await t.post("/api/stop", { taskId: t.task().id });
-
-    const goal = t.link("w1");
-    await t.add({ title: "เป้าหมาย", mode: "goal" });
-    expect((await (await goal).woken).message).toContain('"action":"cards"');
-    await t.hook("w1", "Stop", { last_assistant_message: block({ action: "cards", cards: [{ id: "1", title: "การ์ดแรก", body: "x" }, { id: "2", title: "การ์ดสอง", body: "y", after: ["1"] }] }), background_tasks: [] });
-    await until(() => store.allTasks().some((x) => x.title === "การ์ดสอง"));
-    expect(store.allTasks().find((x) => x.title === "เป้าหมาย")!.status).toBe("closed");
   } finally {
     t.close();
   }

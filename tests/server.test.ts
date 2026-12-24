@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { childEnv, type AgentOptions } from "../src/agent";
 import { createServer } from "../src/server";
 import * as store from "../src/store";
+import { team } from "../src/teams";
 import { sandbox, sh } from "./fixtures";
 
 setDefaultTimeout(30_000);
@@ -25,9 +26,10 @@ test("API needs the token, same origin and JSON", async () => {
     expect((await fetch(`${base}/api/state`, { headers: { authorization: "Bearer secret", host: "evil.example" } })).status).toBe(403);
     const login = await fetch(`${base}/?token=secret`, { redirect: "manual" });
     expect(login.headers.get("set-cookie")).toContain("HttpOnly");
-    expect((await post("/api/projects", { path: repo }, { origin: "http://evil.example" })).status).toBe(403);
-    expect((await post("/api/projects", { path: repo }, { "content-type": "text/plain" })).status).toBe(403);
-    expect((await post("/api/projects", { path: repo })).status).toBe(200);
+    const add = { path: repo, title: "x", backlog: true };
+    expect((await post("/api/tasks", add, { origin: "http://evil.example" })).status).toBe(403);
+    expect((await post("/api/tasks", add, { "content-type": "text/plain" })).status).toBe(403);
+    expect((await post("/api/tasks", add)).status).toBe(200);
     const projectId = (await state()).projects[0].id;
     expect((await post("/api/tasks", { projectId, teamId: "solo", title: "  " })).status).toBe(400);
     expect((await post("/api/tasks", { projectId, teamId: "nope", title: "x" })).status).toBe(404);
@@ -44,7 +46,8 @@ test("runs tasks side by side but only one at a time in a real folder", async ()
   const agent = (_: AgentOptions) => ({ busy: false, ask: () => new Promise<string>((r) => release.push(() => r("เสร็จ"))), say() {}, interrupt() {}, kill() {} });
   const { s, post, state } = start({ deps: { agent } });
   try {
-    for (const place of ["folder", "folder", "worktree"]) await post("/api/tasks", { projectId: p.id, teamId: "solo", title: place, place });
+    for (const place of ["folder", "folder", "worktree"] as const) store.addTask(p, { title: place, place, source: "web", team: team("solo")! });
+    s.tick();
     await until(() => release.length === 2);
     await Bun.sleep(1200);
     expect((await state()).tasks.map((t: any) => t.status)).toEqual(["running", "queued", "running"]);
@@ -64,15 +67,15 @@ test("runs tasks side by side but only one at a time in a real folder", async ()
   }
 });
 
-test("a terminal permission request is answered from the web, once a page is watching", async () => {
+test("only a worker tab holds a permission request for `stili yes`", async () => {
   sandbox();
   const { s, base, post, state } = start();
-  const ask = () => post("/api/hook", { hook_event_name: "PermissionRequest", session_id: "s1", cwd: "/tmp/x", tool_name: "Bash", tool_input: { command: "rm a" }, config_dir: "/cfg" });
+  const ask = (worker = false) => post("/api/hook", { worker, hook_event_name: "PermissionRequest", session_id: "s1", cwd: "/tmp/x", tool_name: "Bash", tool_input: { command: "rm a" }, config_dir: "/cfg" });
   const watch = new AbortController();
   try {
     expect(await (await ask()).json()).toEqual({ output: null });
     await fetch(`${base}/api/stream`, { headers: { authorization: "Bearer secret" }, signal: watch.signal });
-    const waiting = ask();
+    const waiting = ask(true);
     await until(async () => (await state()).terminals.questions.length === 1);
     const q = (await state()).terminals.questions[0];
     expect((await post("/api/term/answer", { id: q.id, allow: true })).status).toBe(200);
@@ -85,14 +88,18 @@ test("a terminal permission request is answered from the web, once a page is wat
 });
 
 test("a queued terminal message is delivered exactly once", async () => {
-  sandbox();
+  const { repo } = sandbox();
+  store.addProject(repo);
   const { s, post, state } = start();
   const fire = async (event: string, extra: object = {}) =>
-    ((await (await post("/api/hook", { hook_event_name: event, session_id: "s1", cwd: "/tmp/x", ...extra })).json()) as any).output;
+    ((await (await post("/api/hook", { hook_event_name: event, session_id: "s1", cwd: repo, ...extra })).json()) as any).output;
   try {
-    expect((await post("/api/term/message", { sessionId: "s1", text: "หยุดก่อน" })).status).toBe(400);
     await fire("SessionStart");
-    expect((await post("/api/term/message", { sessionId: "s1", text: "หยุดก่อน" })).status).toBe(200);
+    await fire("UserPromptSubmit", { prompt: "แก้บั๊ก" });
+    await fire("PostToolBatch", { edited: true });
+    const [card] = store.allTasks();
+    expect(card).toMatchObject({ adopted: true, session: "s1" });
+    expect((await post("/api/say", { taskId: card!.id, text: "หยุดก่อน" })).status).toBe(200);
     expect(await fire("PostToolBatch", { agent_id: "sub" })).toBeNull();
     expect((await fire("Stop")).hookSpecificOutput.additionalContext).toContain("หยุดก่อน");
     expect(await fire("Stop")).toBeNull();
@@ -164,7 +171,6 @@ test("the queue follows priority and blockers, and merged work unblocks the next
     const urgent = await add("ด่วน", { priority: 1 });
     const after = await add("รอด่วน", { priority: 1, blockedBy: [urgent.id] });
     expect(low).toMatchObject({ auto: true, num: 1, status: "backlog" });
-    expect((await api("/api/tasks/update", { taskId: urgent.id, blockedBy: [after.id] })).status).toBe(400);
     expect((await api("/api/tasks/move", { taskId: low.id, to: "pr" })).status).toBe(400);
 
     store.updateTask(urgent.id, { status: "pr", prUrl: "https://example.com/1" });
@@ -342,16 +348,10 @@ test("a new task goes to an idle CLI, waits for its subagents, checks, then open
   }
 });
 
-test("tasks stay in the background when the CLI is switched off, and closing it mid-task stops the card", async () => {
+test("closing the CLI mid-task stops the card", async () => {
   const t = await terminal();
   try {
     await t.link();
-    await t.post("/api/term/accept", { sessionId: "cli1", accepts: false });
-    await t.add();
-    await until(() => t.task().status === "running");
-    expect(t.task().session).toBeUndefined();
-
-    await t.post("/api/term/accept", { sessionId: "cli1", accepts: true });
     await t.add({ title: "อีกงาน" });
     await until(() => t.task().status === "running");
     expect(t.task().session).toBe("cli1");
@@ -408,10 +408,7 @@ test("stop really stops the CLI and its subagents, and a card can be handed to a
   const t = await terminal();
   const out = async (event: string, extra: object = {}) => ((await (await t.hook(event, extra)).json()) as any).output;
   try {
-    const first = await t.link();
-    // ตัวรอถูกใช้ไปกับการปลุก เหมือนงานที่ส่งจากบอร์ด
-    await t.post("/api/term/message", { sessionId: "cli1", text: "เริ่มได้" });
-    await first.woken;
+    const { woken } = await t.link();
     await t.hook("UserPromptSubmit", { prompt: "งานยาว" });
     await t.hook("PostToolBatch", { edited: true });
     const card = () => store.allTasks()[0]!;
@@ -425,15 +422,10 @@ test("stop really stops the CLI and its subagents, and a card can be handed to a
     expect(await out("PostToolBatch", { edited: true })).toBeNull();
     await t.hook("Stop", { last_assistant_message: "จบ", background_tasks: [] });
 
-    // การ์ดใน Backlog ลากใส่ terminal แล้วได้คำสั่งงาน
+    // การ์ดใน Backlog กด "ให้ทำเลย" แล้ว claude ที่เปิดอยู่ได้คำสั่งงาน
     store.setAutoPick(t.p.id, false);
     await t.add({ title: "งานจาก backlog", backlog: true });
-    // หลังถูกหยุดไม่มี Stop มาเติมตัวรอ PostToolBatch เติมให้
-    const woken = t.post("/api/wake", { session_id: "cli1", cwd: t.repo, hook_event_name: "PostToolBatch" }).then((r) => r.json() as any);
-    await until(async () => (await t.state()).terminals.sessions[0].linked);
-    const spare = await (await t.post("/api/wake", { session_id: "cli1", cwd: t.repo, hook_event_name: "PostToolBatch" })).json();
-    expect(spare).toEqual({ message: null, done: true });
-    const res = await t.post("/api/tasks/assign", { taskId: t.task().id, sessionId: "cli1" });
+    const res = await t.post("/api/tasks/move", { taskId: t.task().id, to: "queued" });
     expect(res.status).toBe(200);
     expect((await woken).message).toContain("งานจาก backlog");
     expect(t.task()).toMatchObject({ status: "running", session: "cli1" });
@@ -497,7 +489,7 @@ test("a board job in the CLI runs as Orchestrator, workers, sub-teams and review
 
     // สิทธิ์: กฎปฏิเสธเอง, AI อนุมัติ, ไม่แน่ใจถามคุณ
     expect(why(await hook("PreToolUse", { tool_name: "Bash", agent_id: coder.id, tool_input: { command: "git push" } }))).toContain("git push");
-    const ask = (command: string) => hook("PermissionRequest", { agent_id: coder.id, tool_name: "Bash", tool_input: { command } });
+    const ask = (command: string) => hook("PermissionRequest", { worker: true, agent_id: coder.id, tool_name: "Bash", tool_input: { command } });
     expect((await ask("bun add zod")).hookSpecificOutput.decision.behavior).toBe("allow");
     const watch = new AbortController();
     await fetch(`${t.base}/api/stream`, { headers: { authorization: "Bearer secret" }, signal: watch.signal });
@@ -584,5 +576,41 @@ test("locked to the normal account: other accounts are invisible and agents igno
     else process.env.CLAUDE_CONFIG_DIR = before;
     watch.abort();
     s.stop();
+  }
+});
+
+test("/stili:goal keeps the same chat working until the checks pass, then opens a PR", async () => {
+  const opened: string[] = [];
+  const t = await terminal({ deps: { openPr: async (_ws: unknown, _t: unknown, _title: string, body: string) => (opened.push(body), "https://pr/goal") } as any });
+  const card = () => store.allTasks()[0]!;
+  const done = (checks: string) => `\`\`\`json\n{"action":"done","title":"ทำตามเป้า","summary":"เสร็จ","checks":["${checks}"]}\n\`\`\``;
+  try {
+    await t.hook("SessionStart");
+    const { woken } = await t.link();
+    await t.hook("UserPromptSubmit", { prompt: "/stili:goal ให้มีไฟล์ fixed.txt\nและเทสต์ผ่าน" });
+    expect(card()).toMatchObject({ goal: true, title: "ให้มีไฟล์ fixed.txt", session: "cli1", auto: true, openedBy: { kind: "terminal" } });
+    expect(card().adopted).toBeUndefined();
+    // รอบของ skill จบ แล้ว stili ส่งงานพร้อม worktree กลับเข้าแชตเดิม
+    await t.hook("Stop", { last_assistant_message: "เข้าคิวแล้ว", background_tasks: [] });
+    const brief = (await woken).message;
+    expect(brief).toContain("เป้าหมาย: ให้มีไฟล์ fixed.txt");
+    expect(brief).toContain(card().ws!.dir);
+    expect(card()).toMatchObject({ status: "running", session: "cli1" });
+    expect(card().startedAt).toBeGreaterThan(0);
+    expect(store.allTasks()).toHaveLength(1);
+
+    // ยังไม่ถึงเป้า: คำสั่งตรวจไม่ผ่าน สั่งให้ทำต่อ
+    const again = t.wake();
+    await t.hook("Stop", { last_assistant_message: done("test -f fixed.txt"), background_tasks: [] });
+    expect((await again).message).toContain("test -f fixed.txt");
+    expect(card()).toMatchObject({ status: "running", round: 1 });
+    expect(opened).toEqual([]);
+
+    sh(card().ws!.dir, "sh", "-c", "echo ok > fixed.txt && git add -A && git commit -qm fix");
+    await t.hook("Stop", { last_assistant_message: done("test -f fixed.txt"), background_tasks: [] });
+    await until(() => card().status === "pr");
+    expect(card().prUrl).toBe("https://pr/goal");
+  } finally {
+    t.s.stop();
   }
 });
