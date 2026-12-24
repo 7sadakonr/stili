@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
-import type { AgentOptions } from "../src/agent";
+import { childEnv, type AgentOptions } from "../src/agent";
 import { createServer } from "../src/server";
 import * as store from "../src/store";
 import { sandbox, sh } from "./fixtures";
@@ -436,5 +436,150 @@ test("stop really stops the CLI and its subagents, and a card can be handed to a
     expect(t.task()).toMatchObject({ status: "running", session: "cli1" });
   } finally {
     t.s.stop();
+  }
+});
+
+test("a board job in the CLI runs as Orchestrator, workers, sub-teams and reviewer, with the Permission agent", async () => {
+  const judged: string[] = [];
+  const t = await terminal({ deps: { judge: async (q) => (judged.push(q), JSON.parse(q).input.command.startsWith("curl") ? '{"decision":"ask","reason":"ออกเครือข่าย"}' : '{"decision":"allow","reason":"ใช้ในงาน"}') } });
+  const hook = async (event: string, extra: object = {}) => ((await (await t.hook(event, { orchestrates: true, ...extra })).json()) as any).output;
+  let seq = 0;
+  const spawn = async (type: string, description: string, parent?: string) => {
+    const out = await hook("PreToolUse", { tool_name: "Agent", agent_id: parent, tool_input: { subagent_type: type, description, model: "sonnet" } });
+    if (out) return { id: "", denied: out.hookSpecificOutput.permissionDecisionReason as string };
+    const id = `a${++seq}`;
+    await hook("SubagentStart", { agent_id: id, agent_type: type });
+    return { id, denied: "" };
+  };
+  const stop = (id: string, report = "เสร็จ") => hook("SubagentStop", { agent_id: id, last_assistant_message: report });
+  const pass = (ok: boolean) => `\`\`\`json\n{"pass": ${ok}, "reason": "${ok ? "ผ่าน" : "เทสต์ล้ม"}"}\n\`\`\``;
+  const steps = () => t.task().steps!.map((s) => [s.id, s.status, s.note]);
+  try {
+    await hook("SessionStart");
+    const { woken } = await t.link();
+    await t.add();
+    const brief = (await woken).message;
+    expect(brief).toContain("stili:worker");
+    expect(t.task()).toMatchObject({ status: "running", orchestrated: true });
+    const dir = t.task().ws!.dir;
+    const write = (path: string, content?: string, agent_id?: string) => hook("PreToolUse", { tool_name: "Write", agent_id, tool_input: { file_path: path, content } });
+    const why = (out: any) => out.hookSpecificOutput.permissionDecisionReason;
+
+    // ก่อนมีแผน: สร้าง worker หรือแก้ไฟล์เองไม่ได้
+    expect((await spawn("stili:worker", "w1 API")).denied).toContain("plan.json");
+    expect(why(await write(`${dir}/sum.js`, "x"))).toContain("Orchestrator ไม่แก้ไฟล์");
+    expect(why(await write(`${dir}/.stili/plan.json`, "{}"))).toContain("ไม่ตรงรูปแบบ");
+    const step = (id: string, after: string[] = []) => ({ id, title: `งาน ${id}`, instructions: "ทำ", accept: "ผ่าน", role: "coder", model: "opus", after });
+    expect((await write(`${dir}/.stili/plan.json`, JSON.stringify({ action: "assign", checks: [], tasks: [step("w1"), step("w2"), step("w3", ["w1"])] }))).hookSpecificOutput.permissionDecision).toBe("allow");
+    expect(steps()).toEqual([["w1", "todo", undefined], ["w2", "todo", undefined], ["w3", "todo", undefined]]);
+    // แผนใหม่แทนคำสั่งตรวจเดิมได้
+    const plan = (checks: string[]) => write(`${dir}/.stili/plan.json`, JSON.stringify({ action: "assign", checks, tasks: [step("w1"), step("w2"), step("w3", ["w1"])] }));
+    await plan(["bun test nope"]);
+    expect(t.task().checks).toEqual(["bun test nope"]);
+    await plan([]);
+    expect(t.task().checks).toEqual([]);
+
+    expect((await spawn("general-purpose", "w1 API")).denied).toContain("stili:worker");
+    expect((await spawn("stili:worker", "w3 เทสต์")).denied).toContain("w1");
+    expect((await hook("PreToolUse", { tool_name: "Agent", tool_input: { subagent_type: "stili:worker", description: "w1", name: "mate" } })).hookSpecificOutput.permissionDecision).toBe("deny");
+    const w1 = await spawn("stili:worker", "w1 API");
+    expect((await spawn("stili:worker", "w1 ซ้ำ")).denied).toContain("มี worker");
+
+    // worker แตกทีมย่อยได้ ลูกทีมแตกต่อไม่ได้ และ worker ที่รอลูกทีมยังไม่ถือว่าจบ
+    const coder = await spawn("stili:coder", "เขียน API", w1.id);
+    expect((await spawn("stili:coder", "ลึกไป", coder.id)).denied).toContain("เฉพาะ worker");
+    await stop(w1.id, "รอลูกทีม");
+    expect(steps()[0]).toEqual(["w1", "doing", "รอทีมย่อย"]);
+    expect(t.task().steps![0]!.team).toMatchObject([{ role: "coder", title: "เขียน API", status: "doing" }]);
+
+    // สิทธิ์: กฎปฏิเสธเอง, AI อนุมัติ, ไม่แน่ใจถามคุณ
+    expect(why(await hook("PreToolUse", { tool_name: "Bash", agent_id: coder.id, tool_input: { command: "git push" } }))).toContain("git push");
+    const ask = (command: string) => hook("PermissionRequest", { agent_id: coder.id, tool_name: "Bash", tool_input: { command } });
+    expect((await ask("bun add zod")).hookSpecificOutput.decision.behavior).toBe("allow");
+    const watch = new AbortController();
+    await fetch(`${t.base}/api/stream`, { headers: { authorization: "Bearer secret" }, signal: watch.signal });
+    const waiting = ask("curl http://example.com");
+    await until(async () => (await t.state()).terminals.questions.length === 1);
+    const q = (await t.state()).terminals.questions[0];
+    expect(q.note).toBe("ออกเครือข่าย");
+    await t.post("/api/term/answer", { id: q.id, allow: false });
+    expect((await waiting).hookSpecificOutput.decision.behavior).toBe("deny");
+    watch.abort();
+    expect(t.task().permissions!.filter((p) => p.agent === "w1/coder").map((p) => [p.agent, p.behavior, p.by])).toEqual([["w1/coder", "deny", "rule"], ["w1/coder", "deny", "rule"], ["w1/coder", "allow", "ai"], ["w1/coder", "deny", "you"]]);
+
+    await stop(coder.id);
+    await hook("SubagentStart", { agent_id: w1.id, agent_type: "stili:worker" });
+    await stop(w1.id);
+    expect(steps()[0]).toEqual(["w1", "doing", "รอตรวจ"]);
+    const bad = await spawn("stili:reviewer", "ตรวจ w1");
+    await stop(bad.id, pass(false));
+    expect(steps()[0]).toEqual(["w1", "failed", "เทสต์ล้ม"]);
+    const again = await spawn("stili:worker", "w1 แก้");
+    await stop(again.id);
+    // ผลตรวจรอบก่อนใช้กับงานรอบใหม่ไม่ได้
+    expect(steps()[0]).toEqual(["w1", "doing", "รอตรวจ"]);
+    const good = await spawn("stili:reviewer", "ตรวจ w1");
+    await stop(good.id, pass(true));
+    expect(steps()[0]).toEqual(["w1", "done", undefined]);
+
+    // ปิดงานตอนยังตรวจไม่ครบถูกส่งกลับ
+    const next = t.wake();
+    await until(async () => (await t.state()).terminals.sessions[0]?.linked);
+    await hook("Stop", { last_assistant_message: done(), background_tasks: [] });
+    expect((await next).message).toContain("w2 งาน w2, w3 งาน w3");
+    expect(t.task().status).toBe("running");
+  } finally {
+    t.s.stop();
+  }
+});
+
+test("typed work is not judged by the Permission agent, and a subagent report is not a typed command", async () => {
+  const judged: string[] = [];
+  const t = await terminal({ deps: { judge: async (q) => (judged.push(q), '{"decision":"allow"}') } });
+  const hook = async (event: string, extra: object = {}) => ((await (await t.hook(event, { orchestrates: true, ...extra })).json()) as any).output;
+  try {
+    await hook("SessionStart");
+    await hook("UserPromptSubmit", { prompt: "เพิ่มฟังก์ชัน" });
+    await hook("PostToolBatch", { edited: true });
+    expect(t.task().adopted).toBe(true);
+    expect(await hook("PermissionRequest", { tool_name: "Bash", tool_input: { command: "bun add zod" } })).toBeNull();
+    expect(await hook("PreToolUse", { tool_name: "Bash", tool_input: { command: "git push" } })).toBeNull();
+    expect(judged).toEqual([]);
+    const before = t.task().body;
+    await hook("UserPromptSubmit", { prompt: '<agent-message from="a1">\n[Subagent hand-back] เสร็จแล้ว' });
+    expect(t.task().body).toBe(before);
+  } finally {
+    t.s.stop();
+  }
+});
+
+test("locked to the normal account: other accounts are invisible and agents ignore their config dir", async () => {
+  sandbox();
+  store.saveConfig({ claudeConfigDir: "default", configDirs: ["", "/other"] });
+  const listed: string[] = [];
+  const { s, base, post, state } = start({ list: async (dir: string) => (listed.push(dir), []) });
+  const hook = async (config_dir: string, session_id: string) =>
+    ((await (await post("/api/hook", { hook_event_name: "SessionStart", session_id, cwd: "/tmp/x", config_dir })).json()) as any).output;
+  const watch = new AbortController();
+  const before = process.env.CLAUDE_CONFIG_DIR;
+  try {
+    process.env.CLAUDE_CONFIG_DIR = "/other";
+    expect(childEnv().CLAUDE_CONFIG_DIR).toBeUndefined();
+    await hook("/other", "second");
+    expect(await (await post("/api/wake", { session_id: "second", cwd: "/tmp/x", config_dir: "/other" })).json()).toEqual({ message: null, done: true });
+    await fetch(`${base}/api/stream`, { headers: { authorization: "Bearer secret" }, signal: watch.signal });
+    await until(() => listed.length > 0);
+    expect(new Set(listed)).toEqual(new Set([""]));
+    expect((await state()).terminals.sessions).toEqual([]);
+    expect([store.ownAccount("~/.claude"), store.ownAccount("/other")]).toEqual([true, false]);
+    // ไม่ล็อกยังเหมือนเดิม
+    store.saveConfig({ claudeConfigDir: undefined });
+    expect(childEnv().CLAUDE_CONFIG_DIR).toBe("/other");
+    expect(store.ownAccount("/other")).toBe(true);
+  } finally {
+    if (before === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = before;
+    watch.abort();
+    s.stop();
   }
 });

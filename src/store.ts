@@ -21,6 +21,9 @@ export interface Step {
   isolated: boolean; ws?: Workspace; report?: string;
   /** ลูกทีมคนที่เท่าไรที่ทำอยู่ */
   slot?: number;
+  /** งานใน terminal: บทบาทในแผน สิ่งที่รออยู่ และทีมย่อยของ worker */
+  role?: string; note?: string;
+  team?: { id: string; role: string; title: string; status: "doing" | "done"; model?: string }[];
 }
 export interface Task {
   id: string; projectId: string; title: string; body: string; source: Source;
@@ -78,7 +81,12 @@ export interface Task {
   background?: boolean;
   /** stili เลือก claude ใน terminal ให้เอง เริ่มใหม่แล้วเลือกใหม่ได้ */
   routed?: boolean;
+  /** claude ใน terminal ทำแบบ Orchestrator → worker และปิดงานได้เมื่อตรวจผ่านครบ */
+  orchestrated?: boolean;
+  /** คำขอสิทธิ์ที่ Permission agent หรือคุณตัดสินแล้ว */
+  permissions?: Permit[];
 }
+export interface Permit { id: string; at: number; agent: string; tool: string; what: string; behavior: "allow" | "deny" | "ask"; by: "rule" | "ai" | "you"; reason: string }
 export interface Project { id: string; name: string; path: string; git?: boolean; autoPick?: boolean;
   /** ตามแก้ PR ให้เข้ากับ branch หลัก ค่าเริ่มต้นเปิด */
   keepUp?: boolean }
@@ -89,6 +97,8 @@ export interface Config {
   reviewerModel: string;
   /** ลูกทีมที่ทำพร้อมกันได้ต่อหนึ่งงาน */
   teamSize: number;
+  /** model ของ Permission agent */
+  permissionModel: string;
   /** เปิด claude ใน terminal แล้วเปิด server และเพิ่มโปรเจกต์ให้เอง */
   autoStart: boolean;
   /** config dir ของ claude ที่เคยใช้ ("" คือค่า default) ใช้หา session ใน terminal */
@@ -115,7 +125,7 @@ export function writeJson(file: string, value: unknown) {
   renameSync(tmp, file);
 }
 
-const DEFAULTS: Config = { maxTasks: 4, compact: 400_000, summarizerModel: "haiku", advisorModel: "opus", reviewerModel: "sonnet", teamSize: 3, configDirs: [""], autoStart: true };
+const DEFAULTS: Config = { maxTasks: 4, compact: 400_000, summarizerModel: "haiku", advisorModel: "opus", reviewerModel: "sonnet", teamSize: 3, permissionModel: "haiku", configDirs: [""], autoStart: true };
 export function config(): Config {
   return { ...DEFAULTS, ...readJson<Partial<Config>>(join(home(), "config.json"), {}) };
 }
@@ -135,6 +145,18 @@ export function rememberConfigDir(dir: string) {
   const all = config().configDirs;
   if (!all.includes(dir)) saveConfig({ configDirs: [...all, dir] });
 }
+
+/** ~/x เป็นที่เดียวกับ /Users/…/x และ ~/.claude คือค่าเริ่มต้น ("") */
+const accountDir = (dir: string) => {
+  const full = dir === "default" || !dir ? "" : dir.replace(/^~(?=\/|$)/, homedir()).replace(/\/+$/, "");
+  return full === join(homedir(), ".claude") ? "" : full;
+};
+/** config dir เดียวที่ stili ใช้เมื่อตั้ง claudeConfigDir ("" คือบัญชีธรรมดา) ไม่ตั้ง = undefined ใช้ทุกบัญชี */
+export function account(): string | undefined {
+  const set = config().claudeConfigDir;
+  return set ? accountDir(set) : undefined;
+}
+export const ownAccount = (dir: string) => account() === undefined || accountDir(dir) === account();
 
 export const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 

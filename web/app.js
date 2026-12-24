@@ -66,6 +66,32 @@ const waitingOn = (t) => (t.blockedBy ?? []).map((id) => S.tasks.find((x) => x.i
 const subRow = (a) => h("span", { className: `step ${a.status}` }, `${STEP_MARK[a.status]} ${a.title}`,
   a.status === "doing" && a.activity ? h("span", { className: "m" }, a.activity) : null);
 const current = () => S.tasks.find((x) => x.id === selected);
+const PERMIT_MARK = { allow: "✓", deny: "✗", ask: "?" };
+const PERMIT_BY = { rule: "กฎ", ai: "AI", you: "คุณ" };
+/** งานใน terminal แบบ Orchestrator: worker ตามแผน และทีมย่อยใต้แต่ละตัว */
+function tree(t) {
+  const steps = t.steps ?? [];
+  const passed = new Set(steps.filter((s) => s.status === "done").map((s) => s.id));
+  const lead = t.status === "running" ? "doing" : passed.size && passed.size === steps.length ? "done" : "todo";
+  return [
+    h("span", { className: `step ${lead}` }, `${STEP_MARK[lead]} Orchestrator`, steps.length ? null : h("span", { className: "m" }, "กำลังวางแผน")),
+    ...steps.map((s) => {
+      const waiting = s.status === "todo" ? s.after.filter((id) => !passed.has(id)) : [];
+      const note = waiting.length ? `รอ ${waiting.join(", ")}` : s.note?.split("\n")[0].slice(0, 60);
+      return h("span", { className: `step worker ${s.status}` }, `${STEP_MARK[s.status]} ${s.id} ${s.title}`,
+        h("span", { className: "m" }, [t.team.members.find((m) => m.id === s.id)?.model, note].filter(Boolean).join(" · ")),
+        s.team?.length ? h("span", { className: "crew" }, s.team.map((a) => h("span", { className: `step ${a.status}`, title: a.title }, `${STEP_MARK[a.status]} ${a.role}`))) : null);
+    }),
+  ];
+}
+/** สรุปการตัดสินสิทธิ์บนการ์ด */
+function shield(t) {
+  const list = t.permissions ?? [];
+  const asks = asksOf(t).length;
+  if (!list.length) return null;
+  const count = (behavior) => list.filter((p) => p.behavior === behavior).length;
+  return h("span", { className: "m" }, `🛡 อนุมัติ ${count("allow")} · ปฏิเสธ ${count("deny")}${asks ? ` · รอคุณ ${asks}` : ""}`);
+}
 const options = (list, value) => {
   const el = list.map(([v, label]) => h("option", { value: v }, label));
   return (select) => {
@@ -80,6 +106,7 @@ function permissionBox(q, who, answer) {
   const why = h("input", { placeholder: "เหตุผลถ้าไม่อนุมัติ (ไม่บังคับ)", ariaLabel: "เหตุผลถ้าไม่อนุมัติ" });
   return h("div", { className: "ask" },
     h("b", { className: "warn" }, `${who} ขอใช้ ${q.tool}`),
+    q.note ? h("span", { className: "m" }, `Permission agent: ${q.note}`) : null,
     h("pre", {}, q.input.command ?? q.input.file_path ?? JSON.stringify(q.input, null, 2)),
     why,
     h("div", { className: "row" },
@@ -184,7 +211,8 @@ function card(t) {
   const el = h("button", { className: `card${t.id === selected ? " sel" : ""}`, onclick: () => open(t.id), draggable: true },
     h("span", { className: "line" }, h("span", { className: "m" }, t.key), priorityTag(t)),
     h("span", { className: "title" }, t.title),
-    ...(t.session ? steps.map((s) => subRow({ ...s, activity: term?.agents.find((a) => a.id === s.id)?.activity })) : []),
+    ...(t.session && t.orchestrated ? tree(t) : []),
+    ...(t.session && !t.orchestrated ? steps.map((s) => subRow({ ...s, activity: term?.agents.find((a) => a.id === s.id)?.activity })) : []),
     ...(!t.session && steps.length > 1 ? steps.map((s) => h("span", { className: `step ${s.status}` },
       `${STEP_MARK[s.status]} ${s.status === "doing" && s.slot ? `ลูกทีม ${s.slot} · ` : s.status === "todo" && t.status === "running" ? "รอคิว · " : ""}${s.title}`,
       h("span", { className: "m" }, t.team.members.find((m) => m.id === s.id)?.model))) : []),
@@ -192,6 +220,7 @@ function card(t) {
     t.openedBy ? h("span", { className: "tag ai" }, OPENED[t.openedBy.kind]) : null,
     t.session && t.status === "running" ? stopButton("⏹ หยุด", () => post("/api/stop", { taskId: t.id })) : null,
     t.attachments?.length ? h("span", { className: "tag" }, `ไฟล์แนบ ${t.attachments.length}`) : null,
+    shield(t),
     note ? h("span", { className: `m ${calm ? "" : "warn"}` }, note) : null,
     ...prNotes(t),
     !project ? h("span", { className: "m" }, projectName(t.projectId)) : null);
@@ -362,19 +391,27 @@ function renderTasks() {
 let stepsKey = "";
 function renderSteps(t) {
   const steps = t.steps ?? [];
-  const key = JSON.stringify([t.id, steps]);
+  const permits = t.permissions ?? [];
+  const key = JSON.stringify([t.id, t.status, steps, permits]);
   if (key === stepsKey) return;
   stepsKey = key;
   const name = (id) => steps.find((s) => s.id === id)?.title ?? id;
+  const log = permits.length ? [h("h2", {}, "สิทธิ์ที่ตัดสินแล้ว"),
+    h("ul", { className: "permits" }, permits.slice(-30).reverse().map((p) => h("li", { className: `step ${p.behavior === "allow" ? "done" : "failed"}` },
+      `${PERMIT_MARK[p.behavior]} ${p.agent} · ${p.what}`, h("span", { className: "m" }, `${PERMIT_BY[p.by]}: ${p.reason}`))))] : [];
+  if (t.session && t.orchestrated) {
+    return $("steps").replaceChildren(h("h2", {}, `งานย่อย ${steps.filter((s) => s.status === "done").length}/${steps.length}`), ...tree(t),
+      h("ul", {}, steps.filter((s) => s.report).map((s) => h("li", { className: `step ${s.status}` }, `${s.id} รายงาน`, h("pre", {}, s.report)))), ...log);
+  }
   if (t.session) {
-    return $("steps").replaceChildren(...(steps.length ? [h("h2", {}, `subagent ${steps.filter((s) => s.status === "done").length}/${steps.length}`),
+    return $("steps").replaceChildren(...log, ...(steps.length ? [h("h2", {}, `subagent ${steps.filter((s) => s.status === "done").length}/${steps.length}`),
       h("ul", {}, steps.map((s) => h("li", { className: `step ${s.status}` }, `${STEP_MARK[s.status]} ${s.title}`,
         s.report ? h("pre", {}, s.report) : null)))] : []));
   }
   $("steps").replaceChildren(...(steps.length ? [h("h2", {}, `งานย่อย ${steps.filter((s) => s.status === "done").length}/${steps.length}`),
     h("ul", {}, steps.map((s) => h("li", { className: `step ${s.status}` },
       `${STEP_MARK[s.status]} ${s.title}`,
-      h("span", { className: "m" }, `${s.status === "doing" && s.slot ? `ลูกทีม ${s.slot}` : s.id} · เกณฑ์ผ่าน: ${s.accept}${s.after.length ? ` · รอ ${s.after.map(name).join(", ")}` : ""}${s.attempts ? ` · ไม่ผ่าน ${s.attempts} ครั้ง` : ""}`))))] : []));
+      h("span", { className: "m" }, `${s.status === "doing" && s.slot ? `ลูกทีม ${s.slot}` : s.id} · เกณฑ์ผ่าน: ${s.accept}${s.after.length ? ` · รอ ${s.after.map(name).join(", ")}` : ""}${s.attempts ? ` · ไม่ผ่าน ${s.attempts} ครั้ง` : ""}`))))] : []), ...log);
 }
 
 let headKey = "";
@@ -407,7 +444,7 @@ function renderHead(t) {
   $("head").replaceChildren(...[
     h("h2", {}, `${t.key} ${t.title}`),
     h("span", { className: "m" }, t.session
-      ? `${mark(t)} · ${projectName(t.projectId)} · claude ใน terminal (สิทธิ์ตามที่ตั้งใน terminal)`
+      ? `${mark(t)} · ${projectName(t.projectId)} · claude ใน terminal (${t.adopted ? "สิทธิ์ตามที่ตั้งใน terminal" : "Permission agent ตัดสินสิทธิ์"})`
       : `${mark(t)} · ${projectName(t.projectId)} · ${t.team.name} · ${where}${rounds}${t.team.allowAll !== false ? " · allow all" : ""}`),
     safeUrl ? h("a", { href: safeUrl, target: "_blank", rel: "noopener noreferrer" }, "เปิด PR ใน GitHub") : null,
     t.openedBy ? h("span", { className: "m" }, `${OPENED[t.openedBy.kind]}${t.openedBy.task ? ` (${S.tasks.find((x) => x.id === t.openedBy.task)?.key ?? ""})` : ""}`) : null,
@@ -577,12 +614,16 @@ function renderControls() {
   const size = $("teamSize");
   if (!size.options.length) options(Array.from({ length: 8 }, (_, i) => [String(i + 1), `${i + 1} คน`]), "3")(size);
   if (document.activeElement !== size) size.value = String(S.settings.teamSize);
+  const judge = $("permissionModel");
+  if (!judge.options.length) options(["haiku", "sonnet", "opus"].map((m) => [m, m]), "haiku")(judge);
+  if (document.activeElement !== judge) judge.value = S.settings.permissionModel;
   const chosen = S.projects.find((p) => p.id === project);
   $("autoPickRow").hidden = !chosen || view !== "tasks";
   $("autoPick").checked = chosen?.autoPick !== false;
   $("keepUpRow").hidden = $("autoPickRow").hidden || chosen.git === false;
   $("keepUp").checked = chosen?.keepUp !== false;
 }
+$("permissionModel").onchange = () => post("/api/settings", { permissionModel: $("permissionModel").value });
 $("teamSize").onchange = () => post("/api/settings", { teamSize: Number($("teamSize").value) });
 $("keepUp").onchange = () => post("/api/settings", { projectId: project, keepUp: $("keepUp").checked });
 $("autoPick").onchange = () => post("/api/settings", { projectId: project, autoPick: $("autoPick").checked });

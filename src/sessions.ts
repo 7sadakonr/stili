@@ -6,12 +6,24 @@ export interface HookInput {
   hook_event_name: string; session_id: string; cwd?: string; agent_id?: string;
   tool_name?: string; tool_input?: any; last_assistant_message?: string; config_dir?: string; prompt?: string;
   agent_type?: string; tool?: string; edited?: boolean; background_tasks?: { type?: string; status?: string }[];
+  /** plugin รุ่นที่ส่ง PreToolUse ครบ จึงให้ทำแบบ Orchestrator ได้ */
+  orchestrates?: boolean;
 }
 /** subagent ที่ claude ใน terminal เปิด */
-export interface Sub { id: string; type: string; title: string; status: "doing" | "done"; activity?: string; report?: string }
+export interface Sub {
+  id: string; type: string; title: string; status: "doing" | "done"; activity?: string; report?: string;
+  /** agent ที่สร้างตัวนี้ (ไม่มี = claude หลัก) และ model ที่ระบุตอนสร้าง */
+  parent?: string; model?: string;
+  /** ลำดับการเริ่ม ใช้บอกว่าผลตรวจมาหลังงานรอบไหน */
+  seq: number;
+}
+/** subagent ที่ถูกสั่งสร้างแล้วแต่ยังไม่แจ้งเริ่ม */
+export interface Spawn { title: string; type: string; parent?: string; model?: string }
+/** ผลของ Permission agent answered ถูกเรียกเมื่อคนตอบแทน */
+export interface Ruled { behavior: "allow" | "deny" | "ask"; reason: string; answered: (allow: boolean) => void }
 export interface Listed { sessionId: string; cwd: string; kind: string; pid?: number; name?: string; status?: string; waitingFor?: string }
 export interface TermMessage { text: string; sent: boolean }
-interface Ask { id: string; sessionId: string; agentId?: string; tool: string; input: any; at: number; resolve: (o: object | null) => void }
+interface Ask { id: string; sessionId: string; agentId?: string; tool: string; input: any; at: number; note?: string; answered?: (allow: boolean) => void; resolve: (o: object | null) => void }
 
 /** claude รายงานว่าว่างนานเกินนี้ทั้งที่ไม่มี Stop แปลว่าถูกขัดจังหวะใน terminal */
 const INTERRUPTED_AFTER_MS = 15_000;
@@ -21,6 +33,7 @@ interface Hooked {
   cwd: string; lastText?: string; prompt?: string; busy?: boolean; since: number;
   /** รอบนี้ยังไม่ได้แจ้งว่าเป็นงาน */
   idleTurn?: boolean;
+  orchestrates?: boolean;
 }
 const STOP = { continue: false, stopReason: "ผู้ใช้สั่งหยุดจากบอร์ด stili" };
 
@@ -45,8 +58,8 @@ export class Terminals {
   private inbox = new Map<string, TermMessage[]>();
   private asks = new Map<string, Ask>();
   private subs = new Map<string, Sub[]>();
-  /** ชื่องานของ subagent ที่กำลังจะเริ่ม มาก่อน SubagentStart ตามลำดับ */
-  private titles = new Map<string, string[]>();
+  /** subagent ที่กำลังจะเริ่ม มาก่อน SubagentStart ตามลำดับ */
+  private spawning = new Map<string, Spawn[]>();
   /** session ที่สั่งหยุดไว้ จนกว่าจะมีคำสั่งใหม่ */
   private halted = new Set<string>();
   private refreshing = false;
@@ -62,6 +75,10 @@ export class Terminals {
     /** รอบนี้แก้ไฟล์หรือเปิด subagent */
     worked?: (sessionId: string, cwd: string, prompt: string) => void;
     interrupted?: (sessionId: string) => void;
+    /** กฎของงานจากบอร์ดก่อนใช้เครื่องมือ คืนค่าที่จะส่งกลับ hook */
+    gate?: (sessionId: string, input: HookInput, agents: Sub[], pending: Spawn[]) => { deny: boolean; output: object } | null;
+    /** Permission agent คืน null เมื่อไม่ใช่งานจากบอร์ด */
+    rule?: (sessionId: string, input: HookInput, agent: Sub | undefined) => Promise<Ruled | null>;
   }) {}
 
   async refresh() {
@@ -70,7 +87,8 @@ export class Terminals {
     try {
       const skip = this.o.exclude();
       const next: typeof this.listed = new Map();
-      for (const configDir of store.config().configDirs) {
+      const only = store.account();
+      for (const configDir of only === undefined ? store.config().configDirs : [only]) {
         // อ่านไม่สำเร็จ ให้ถือรายการเดิม ไม่ใช่ถือว่าทุก session ปิดไปแล้ว
         const rows = await (this.o.list ?? claudeAgents)(configDir)
           .catch(() => [...this.listed.values()].filter((s) => s.configDir === configDir));
@@ -118,13 +136,13 @@ export class Terminals {
   }
 
   get questions() {
-    return [...this.asks.values()].map(({ resolve, at, agentId, ...a }) => a);
+    return [...this.asks.values()].map(({ resolve, at, agentId, answered, ...a }) => a);
   }
 
   /** เริ่มงานใหม่ ล้างรายการ subagent ของงานก่อน */
   reset(sessionId: string) {
     this.subs.delete(sessionId);
-    this.titles.delete(sessionId);
+    this.spawning.delete(sessionId);
   }
 
   private subagent(sid: string, input: HookInput) {
@@ -133,16 +151,30 @@ export class Terminals {
     const found = list.find((a) => a.id === id);
     const event = input.hook_event_name;
     if (event === "PreToolUse") {
-      if (input.tool_name === "Agent") this.titles.set(sid, [...(this.titles.get(sid) ?? []), String(input.tool_input?.description ?? "")]);
+      if (input.tool_name !== "Agent") return;
+      const g = input.tool_input ?? {};
+      this.spawning.set(sid, [...(this.spawning.get(sid) ?? []), { title: String(g.description ?? ""), type: String(g.subagent_type ?? ""), parent: id, model: g.model }]);
       return;
     }
     if (!id) return;
+    const childrenBusy = () => list.some((a) => a.parent === id && a.status === "doing") || !!this.spawning.get(sid)?.some((a) => a.parent === id);
     if (event === "SubagentStart") {
-      if (found) return;
-      const title = this.titles.get(sid)?.shift() || input.agent_type || "subagent";
-      this.subs.set(sid, [...list, { id, type: input.agent_type ?? "", title, status: "doing" as const }].slice(-30));
+      // ตัวที่รอทีมย่อยถูกปลุกขึ้นมาใหม่
+      if (found) Object.assign(found, { status: "doing", activity: undefined, seq: ++this.seq });
+      else {
+        const queue = this.spawning.get(sid) ?? [];
+        const at = Math.max(0, queue.findIndex((a) => a.type === input.agent_type));
+        const spawn = queue.splice(at, 1)[0];
+        const title = spawn?.title || input.agent_type || "subagent";
+        this.subs.set(sid, [...list, { id, type: input.agent_type ?? "", title, status: "doing" as const, parent: spawn?.parent, model: spawn?.model, seq: ++this.seq }].slice(-60));
+      }
     } else if (!found) return; // claude มี agent ภายในที่แจ้งจบโดยไม่เคยแจ้งเริ่ม
-    else if (event === "SubagentStop") Object.assign(found, { status: "done", activity: undefined, report: input.last_assistant_message?.slice(-1500) });
+    else if (event === "SubagentStop") {
+      found.report = input.last_assistant_message?.slice(-1500);
+      // จบรอบทั้งที่ลูกทีมยังทำอยู่ จะถูกปลุกมาทำต่อ
+      if (childrenBusy()) found.activity = "รอทีมย่อย";
+      else Object.assign(found, { status: "done", activity: undefined });
+    }
     else if (input.tool) found.activity = input.tool;
     this.o.subagents?.(sid, this.subs.get(sid)!);
   }
@@ -167,6 +199,10 @@ export class Terminals {
 
   agents(sessionId: string): Sub[] {
     return this.subs.get(sessionId) ?? [];
+  }
+
+  orchestrates(sessionId: string): boolean {
+    return !!this.hooked.get(sessionId)?.orchestrates;
   }
 
   /** หยุดจริง: claude และ subagent หยุดที่ขั้นถัดไป คำขอสิทธิ์ที่ค้างถูกปัด */
@@ -255,6 +291,7 @@ export class Terminals {
     const decision = r.allow
       ? { behavior: "allow", ...(a.tool === "AskUserQuestion" ? { updatedInput: { ...a.input, answers: r.answers ?? {} } } : {}) }
       : { behavior: "deny", message: r.message || "ผู้ใช้ไม่อนุมัติผ่านหน้าเว็บ stili" };
+    a.answered?.(r.allow);
     this.close(a, { hookSpecificOutput: { hookEventName: "PermissionRequest", decision } });
     this.publish();
     return true;
@@ -274,11 +311,19 @@ export class Terminals {
     this.hooked.set(sid, {
       ...known, cwd: input.cwd ?? known?.cwd ?? "", since: known?.since ?? Date.now(),
       lastText: (input.agent_id ? undefined : input.last_assistant_message?.slice(-4000)) ?? known?.lastText,
+      orchestrates: input.orchestrates ?? known?.orchestrates,
     });
-    const notification = !!input.prompt?.startsWith("<task-notification");
+    // รายงานจาก subagent และงานเบื้องหลังเข้ามาเป็น prompt แต่ไม่ใช่สิ่งที่ผู้ใช้พิมพ์
+    const notification = /^\s*<(task-notification|agent-message|teammate-message)/.test(input.prompt ?? "");
     if (event === "UserPromptSubmit" && !notification) {
       this.halted.delete(sid);
       this.subs.set(sid, this.agents(sid).filter((a) => a.status === "doing"));
+    }
+    if (event === "PreToolUse") {
+      if (this.halted.has(sid)) return { hookSpecificOutput: { hookEventName: event, permissionDecision: "deny", permissionDecisionReason: STOP.stopReason } };
+      const gated = this.o.gate?.(sid, input, this.agents(sid), this.spawning.get(sid) ?? []);
+      if (!gated?.deny) this.subagent(sid, input);
+      return gated?.output ?? null;
     }
     this.subagent(sid, input);
     // การแจ้งว่างานเบื้องหลังเสร็จไม่ใช่สิ่งที่ผู้ใช้พิมพ์
@@ -308,10 +353,17 @@ export class Terminals {
       return { hookSpecificOutput: { hookEventName: event, decision: { behavior: "deny", message: STOP.stopReason } } };
 
     if (event === "PermissionRequest") {
+      const agent = this.agents(sid).find((a) => a.id === input.agent_id);
+      const ruled = (await this.o.rule?.(sid, input, agent)) ?? null;
+      const reply = (decision: object) => ({ hookSpecificOutput: { hookEventName: event, decision } });
+      // ระหว่างรอ Permission agent ผู้ใช้อาจสั่งหยุด
+      if (this.halted.has(sid)) return reply({ behavior: "deny", message: STOP.stopReason });
+      if (ruled?.behavior === "allow") return reply({ behavior: "allow" });
+      if (ruled?.behavior === "deny") return reply({ behavior: "deny", message: `stili ปฏิเสธ: ${ruled.reason}` });
       // ไม่มีใครเปิดหน้าเว็บ ไม่ต้องให้ hook ค้าง
       if (!watching) return null;
       return new Promise((resolve) => {
-        const a: Ask = { id: `t${++this.seq}`, sessionId: sid, agentId: input.agent_id, tool: String(input.tool_name), input: input.tool_input ?? {}, at: Date.now(), resolve };
+        const a: Ask = { id: `t${++this.seq}`, sessionId: sid, agentId: input.agent_id, tool: String(input.tool_name), input: input.tool_input ?? {}, at: Date.now(), note: ruled?.reason, answered: ruled?.answered, resolve };
         this.asks.set(a.id, a);
         signal.addEventListener("abort", () => { this.close(a, null); this.publish(); });
         this.publish();

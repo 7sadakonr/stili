@@ -12,6 +12,8 @@ export const sh = (cwd: string, ...cmd: string[]) => {
 export function sandbox() {
   const root = mkdtempSync(join(tmpdir(), "stili-"));
   process.env.STILI_HOME = join(root, "home");
+  // เทสต์ต้องไม่เรียก claude จริง
+  process.env.STILI_CLAUDE ??= "false";
   const repo = join(root, "repo"), remote = join(root, "remote.git");
   sh(root, "git", "init", "-q", "--bare", remote);
   sh(root, "git", "init", "-q", "-b", "main", repo);

@@ -29,6 +29,13 @@ async function ensureServer(extra: string[] = []): Promise<Info> {
   return info;
 }
 
+/** ก่อนใช้เครื่องมือ ส่งเฉพาะที่กฎต้องดู เนื้อไฟล์ส่งเฉพาะแผนของ Orchestrator */
+const before = (g: any = {}) => ({
+  description: g.description, subagent_type: g.subagent_type, model: g.model, name: g.name, command: g.command,
+  file_path: g.file_path, notebook_path: g.notebook_path,
+  content: /[\\/]\.stili[\\/]plan\.json$/.test(g.file_path ?? "") ? g.content : undefined,
+});
+
 /** hook ของ Claude Code: ส่งเหตุการณ์ให้ server ทุกความผิดพลาดต้องเงียบ terminal ต้องทำงานต่อได้ */
 async function hook() {
   // agent ของ stili เองและการรันแบบไม่โต้ตอบไม่ต้องเชื่อม
@@ -36,7 +43,7 @@ async function hook() {
   const i = JSON.parse(await Bun.stdin.text());
   let info = store.readJson<Info | null>(serverFile(), null);
   const used = i.tool_calls?.at(-1);
-  const starting = i.hook_event_name === "SessionStart" && store.config().autoStart;
+  const starting = i.hook_event_name === "SessionStart" && store.config().autoStart && store.ownAccount(process.env.CLAUDE_CONFIG_DIR ?? "");
   if (starting) {
     store.rememberConfigDir(process.env.CLAUDE_CONFIG_DIR ?? "");
     try { if (i.cwd) store.addRepo(i.cwd); } catch {}
@@ -50,8 +57,8 @@ async function hook() {
     body: JSON.stringify({
       hook_event_name: i.hook_event_name, session_id: i.session_id, cwd: i.cwd, agent_id: i.agent_id,
       source: i.source, tool_name: i.tool_name,
-      // ตอนสร้าง subagent ใช้แค่ชื่องาน
-      tool_input: i.hook_event_name === "PreToolUse" ? { description: i.tool_input?.description } : i.tool_input,
+      tool_input: i.hook_event_name === "PreToolUse" ? before(i.tool_input) : i.tool_input,
+      orchestrates: true,
       // บล็อกสรุปผลอยู่ท้ายคำตอบ จึงเก็บจากท้าย
       last_assistant_message: i.last_assistant_message?.slice(-6000),
       agent_type: i.agent_type,

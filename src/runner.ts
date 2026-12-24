@@ -4,19 +4,22 @@ import { join } from "node:path";
 import { ClaudeAgent, RateLimited, childEnv, type AgentEvent, type AgentLike, type AgentOptions, type ToolReply, type ToolRequest } from "./agent";
 import * as git from "./git";
 import { blockedCommand } from "./guard";
-import { decide, refusal, safeCommand } from "./policy";
+import { assess, what, type Judge } from "./permission";
+import { decide, safeCommand } from "./policy";
 import { INTERVIEW, intro, review, system } from "./prompts";
 import * as store from "./store";
 import type { Member } from "./teams";
 import { parseReview, parseVerdict, type Verdict } from "./verdict";
 
-export interface Pending { id: string; taskId: string; role: string; tool: string; input: any }
+export interface Pending { id: string; taskId: string; role: string; tool: string; input: any; note?: string }
 export interface Deps {
   agent: (o: AgentOptions) => AgentLike;
   prepare: typeof git.prepare;
   openPr: typeof git.openPr;
   merged: typeof git.merged;
   emit: (type: string, data: unknown) => void;
+  /** model ที่ Permission agent ใช้ ไม่ระบุ = claude จริง */
+  judge?: Judge;
 }
 const defaults: Deps = { agent: (o) => new ClaudeAgent(o), prepare: git.prepare, openPr: git.openPr, merged: git.merged, emit: () => {} };
 
@@ -106,20 +109,42 @@ export class Run {
   private tool(m: Member, { tool, input }: ToolRequest): Promise<ToolReply> {
     const allowAll = this.task.team.allowAll !== false;
     const ctx = { root: this.dirOf(m.id), canEdit: m.canEdit, place: this.task.place, allowAll, uploads: join(store.stiliDir(this.project), "uploads") };
+    // allow all: Permission agent ตัดสินแทน ส่วนคำถามถึงผู้ใช้ไปถึงคนเสมอ
+    if (allowAll && tool !== "AskUserQuestion") return this.permit(m, tool, input, ctx);
     const d = decide(tool, input, ctx);
     if (d === "allow") return Promise.resolve({ behavior: "allow", updatedInput: input });
     if (d === "deny") {
-      const why = (allowAll && refusal(tool, input, ctx)) || "บทบาทนี้ไม่มีสิทธิ์แก้ไฟล์";
-      this.log({ role: m.id, kind: "output", text: `stili ปฏิเสธ: ${why}` });
-      return Promise.resolve({ behavior: "deny", message: `stili ปฏิเสธ: ${why}` });
+      this.log({ role: m.id, kind: "output", text: "stili ปฏิเสธ: บทบาทนี้ไม่มีสิทธิ์แก้ไฟล์" });
+      return Promise.resolve({ behavior: "deny", message: "stili ปฏิเสธ: บทบาทนี้ไม่มีสิทธิ์แก้ไฟล์" });
     }
     if (tool === "AskUserQuestion" && allowAll) {
       if (!(m.lead && this.canAsk)) return Promise.resolve({ behavior: "deny", message: "ไม่มีคนรอตอบ ตัดสินใจเองแล้วบอกสมมติฐานในรายงาน" });
       this.canAsk = false;
     }
+    return this.askUser(m, tool, input);
+  }
+
+  private async permit(m: Member, tool: string, input: any, ctx: Parameters<typeof decide>[2]): Promise<ToolReply> {
+    const r = await assess({ tool, input, ctx, title: this.task.title, agent: m.name }, this.deps.judge);
+    if (this.stopped) return { behavior: "deny", message: this.stopped };
+    const record = (behavior: typeof r.behavior, by: "rule" | "ai" | "you", reason: string) => this.update({
+      permissions: [...(this.task.permissions ?? []), { id: store.newId(), at: Date.now(), agent: m.name, tool, what: what(tool, input), behavior, by, reason }].slice(-100),
+    });
+    if (r.behavior !== "ask") record(r.behavior, r.by, r.reason);
+    if (r.behavior === "allow") return { behavior: "allow", updatedInput: input };
+    if (r.behavior === "deny") {
+      this.log({ role: m.id, kind: "output", text: `stili ปฏิเสธ: ${r.reason}` });
+      return { behavior: "deny", message: `stili ปฏิเสธ: ${r.reason}` };
+    }
+    const reply = await this.askUser(m, tool, input, r.reason);
+    if (!this.stopped) record(reply.behavior, "you", r.reason);
+    return reply;
+  }
+
+  private askUser(m: Member, tool: string, input: any, note?: string): Promise<ToolReply> {
     return new Promise((resolve) => {
       const id = `${this.task.id}-${++this.seq}`;
-      this.pending.set(id, { id, taskId: this.task.id, role: m.id, tool, input, resolve });
+      this.pending.set(id, { id, taskId: this.task.id, role: m.id, tool, input, note, resolve });
       this.deps.emit("question", { id, task: this.task.title });
     });
   }

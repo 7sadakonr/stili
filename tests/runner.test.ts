@@ -194,10 +194,12 @@ test("with allow all, ordinary tools run and unrecoverable ones are refused with
       replies.push(await o.onTool({ tool: "AskUserQuestion", input: {} }));
       return block({ action: "escalate", reason: "จบ" });
     }),
+    judge: async () => '{"decision":"allow","reason":"ใช้ในงาน"}',
   });
   await run.start();
   expect(replies.map((r) => r.behavior)).toEqual(["allow", "deny", "deny"]);
   expect(run.questions).toEqual([]);
+  expect(store.findTask(task.id)!.permissions!.map((x) => [x.what, x.behavior, x.by])).toEqual([["npm install zod", "allow", "ai"], ["git push -f origin main", "deny", "rule"]]);
 });
 
 test("a plan is followed straight away and failing checks send the work back", async () => {
