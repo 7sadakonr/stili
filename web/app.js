@@ -62,6 +62,8 @@ const sessionColumn = (s) => (s.status === "waiting" || S.terminals.questions.so
 const columnOf = (t) => t.status === "running" ? (asksOf(t).length ? "you" : "doing")
   : { backlog: "backlog", queued: "todo", escalated: "you", stopped: "you", done: "review", pr: "review", closed: "done" }[t.status];
 const waitingOn = (t) => (t.blockedBy ?? []).map((id) => S.tasks.find((x) => x.id === id)).filter((x) => x && x.status !== "closed");
+/** เหตุผลที่ agent สั่งรอ ใช้ได้เฉพาะตอนที่การ์ดยังรอครบทุกรหัสนั้น ผู้ใช้เปลี่ยน "รองาน" แล้ว wait ที่ค้างอยู่ถือว่าเก่า */
+const waitOf = (t) => (t.status === "queued" && t.wait?.for.every((key) => S.tasks.some((x) => x.key === key && t.blockedBy?.includes(x.id))) ? t.wait : null);
 /** แถว subagent ของ claude ใน terminal */
 const subRow = (a) => h("span", { className: `step ${a.status}` }, `${STEP_MARK[a.status]} ${a.title}`,
   a.status === "doing" && a.activity ? h("span", { className: "m" }, a.activity) : null);
@@ -200,8 +202,10 @@ function card(t) {
   const steps = t.steps ?? [];
   const note = asks ? `ถาม ${asks} ข้อ`
     : t.awaiting === "plan" ? "แผนพร้อม รอคุณกดทำ"
-    : blockers.length ? `รอ ${blockers.map((b) => b.key).join(", ")}`
+    : blockers.length ? `รอ ${blockers.map((b) => b.key).join(", ")}${waitOf(t) ? ` · ${waitOf(t).reason.split("\n")[0]}` : ""}`
     : t.hold && t.status === "backlog" ? "พักไว้ AI ไม่หยิบ"
+    : t.status === "queued" && S.settings.run === "tabs" && !t.background && t.auto && !t.session
+      ? (S.terminals.sessions.some((s) => s.worker && s.projectId === t.projectId) ? "รอคนงานว่าง" : "รอแท็บคนงาน — พิมพ์ stili work")
     : t.session && t.status === "queued" ? "รอ claude ใน terminal ว่างและเชื่อมแล้ว"
     : t.status === "queued" && t.waitUntil ? mark(t)
     : ["escalated", "stopped"].includes(t.status) ? t.reason?.split("\n")[0]
@@ -313,7 +317,7 @@ function renderTerms() {
     const linked = s.linked || s.hooked;
     const status = !linked ? "ยังไม่เชื่อม" : s.status === "waiting" ? "รอคุณตอบ" : task ? `กำลังทำ ${task.key}` : s.working ? "กำลังทำ" : "ว่าง";
     const el = h("div", { className: `term${linked ? "" : " off"}` },
-      h("button", { type: "button", onclick: () => open(task?.id ?? `s:${s.sessionId}`) }, `${s.working || task ? "●" : "○"} ${sessionName(s)} · ${status}`),
+      h("button", { type: "button", onclick: () => open(task?.id ?? `s:${s.sessionId}`) }, `${s.working || task ? "●" : "○"} ${s.worker ? "คนงาน " : ""}${sessionName(s)} · ${status}`),
       task || s.working ? stopButton("⏹ หยุด", () => post("/api/term/stop", { sessionId: s.sessionId })) : null);
     el.ondragover = (e) => { if (dragging && linked) { e.preventDefault(); el.classList.add("over"); } };
     el.ondragleave = () => el.classList.remove("over");
@@ -418,7 +422,10 @@ let headKey = "";
 function renderHead(t) {
   const others = S.tasks.filter((x) => x.projectId === t.projectId && x.id !== t.id && x.status !== "closed");
   const clis = terminalsOf(t.projectId);
-  const key = JSON.stringify([t, others.map((x) => x.id), !!S.running[t.id], clis.map((s) => [s.sessionId, sessionName(s)])]);
+  const pending = waitingOn(t);
+  const wait = waitOf(t);
+  const waitText = wait ? `รอ ${(pending.length ? pending.map((x) => x.key) : wait.for).join(", ")} แล้วจะทำต่อเอง: ${wait.reason}` : null;
+  const key = JSON.stringify([t, others.map((x) => x.id), waitText, !!S.running[t.id], clis.map((s) => [s.sessionId, sessionName(s)])]);
   if (key === headKey) return;
   headKey = key;
   const safeUrl = t.prUrl?.startsWith("https://") ? t.prUrl : null;
@@ -434,7 +441,12 @@ function renderHead(t) {
   const priority = h("select", { ariaLabel: "ความสำคัญ", onchange: () => post("/api/tasks/update", { taskId: t.id, priority: priority.value }) });
   options(Object.entries(PRIORITY), String(t.priority ?? 3))(priority);
   const blocker = h("select", { ariaLabel: "รองาน", onchange: () => post("/api/tasks/update", { taskId: t.id, blockedBy: blocker.value ? [blocker.value] : [] }) });
-  options([["", "ไม่ต้องรองานอื่น"], ...others.map((x) => [x.id, `รอ ${x.key} ${x.title}`])], t.blockedBy?.[0] ?? "")(blocker);
+  // ตัวเลือกเลือกได้ใบเดียว การ์ดที่รอหลายใบจึงมีตัวเลือกปัจจุบันที่บอกครบทุกรหัส ซึ่งไม่ถูกส่งกลับไปเขียนทับ
+  const many = t.blockedBy?.length > 1;
+  options([["", "ไม่ต้องรองานอื่น"],
+    ...(many && pending.length > 1 ? [["*", `รอ ${pending.map((x) => x.key).join(", ")}`]] : []),
+    ...others.map((x) => [x.id, `รอ ${x.key} ${x.title}`])],
+  many ? (pending.length > 1 ? "*" : pending[0]?.id ?? "") : t.blockedBy?.[0] ?? "")(blocker);
 
   const gone = !!t.session && !sessionOf(t);
   const assignable = clis.length && !S.running[t.id] && t.status !== "closed" && (t.status !== "running" || gone);
@@ -449,6 +461,7 @@ function renderHead(t) {
     safeUrl ? h("a", { href: safeUrl, target: "_blank", rel: "noopener noreferrer" }, "เปิด PR ใน GitHub") : null,
     t.openedBy ? h("span", { className: "m" }, `${OPENED[t.openedBy.kind]}${t.openedBy.task ? ` (${S.tasks.find((x) => x.id === t.openedBy.task)?.key ?? ""})` : ""}`) : null,
     t.reason ? h("p", { className: t.status === "done" || t.awaiting || t.status === "closed" ? "m" : "bad" }, t.reason) : null,
+    waitText ? h("p", { className: "m" }, waitText) : null,
     t.attachments?.length ? h("div", { className: "chips" }, t.attachments.map((f) => chip(t.projectId, f.path.split("/").pop(), f.name))) : null,
     waiting ? h("div", { className: "row" }, priority, blocker) : null,
     t.body ? h("details", { open: !!t.adopted }, h("summary", {}, t.adopted ? "คำสั่งที่พิมพ์" : "รายละเอียดงาน"), h("pre", {}, t.body)) : null,
@@ -477,12 +490,13 @@ function readable(text, members) {
       const v = JSON.parse(raw);
       const name = (to) => members.find((m) => m.id === to || m.name === to)?.name ?? to;
       if (v.action === "plan") return `☰ แผน:\n${v.stories.map((x, i) => `${i + 1}. ${x.title}`).join("\n")}`;
-      if (v.action === "assign") return `☰ แบ่งงาน:\n${v.tasks.map((x) => `→ ${x.title} (${x.model})`).join("\n")}`;
+      if (v.action === "assign") return `☰ แบ่งงาน:\n${v.tasks.map((x) => `→ ${x.title}`).join("\n")}`;
       if (v.action === "cards") return `☰ เปิดการ์ด:\n${v.cards.map((x) => `→ ${x.title}`).join("\n")}`;
       if (v.action === "needs_info") return `? ขอข้อมูลเพิ่ม:\n${v.questions.join("\n")}`;
       if (v.action === "dispatch") return v.tasks.map((x) => `→ ส่งให้ ${name(x.to)}: ${x.instructions}`).join("\n");
       if (v.action === "done") return `✓ ปิดงาน: ${v.summary}`;
       if (v.action === "escalate") return `! ส่งให้คนดู: ${v.reason}`;
+      if (v.action === "wait") return `⏸ รอการ์ด ${v.for.join(", ")}: ${v.reason}`;
     } catch {}
     return block;
   });

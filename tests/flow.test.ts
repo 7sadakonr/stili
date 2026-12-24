@@ -51,7 +51,8 @@ test("assign is validated", () => {
   expect(parseVerdict(assign([step("1", { after: ["2"] }), step("2", { after: ["1"] })]))).toBeNull();
   expect(parseVerdict(assign([step("1", { after: ["9"] })]))).toBeNull();
   expect(parseVerdict(assign(Array.from({ length: 9 }, (_, i) => step(String(i)))))).toBeNull();
-  expect(parseVerdict(assign([step("1", { model: "gpt", role: "boss" })]))).toMatchObject({ tasks: [{ model: "sonnet", role: "coder" }] });
+  expect(parseVerdict(assign([step("1", { model: "gpt", role: "boss" })]))).toMatchObject({ tasks: [{ role: "coder" }] });
+  expect(parseVerdict(assign([step("1", { model: "opus" })]))).not.toHaveProperty("tasks.0.model");
 });
 
 test("one small task runs in the task worktree and ends in a PR with the check results", async () => {
@@ -65,11 +66,20 @@ test("one small task runs in the task worktree and ends in a PR with the check r
   });
   await new Flow(task, p, { agent, openPr }).start();
   expect(current(task.id)).toMatchObject({ status: "pr", prUrl: "https://example.com/pull/1", steps: [{ status: "done", isolated: false }] });
-  expect(current(task.id).team.members.map((m) => [m.id, m.model])).toEqual([["advisor", "opus"], ["reviewer", "sonnet"], ["w1", "haiku"]]);
+  expect(current(task.id).team.members.map((m) => [m.id, m.model])).toEqual([["advisor", "opus"], ["reviewer", "sonnet"], ["w1", "sonnet"]]);
   expect(dirs).toEqual([task.id]);
   expect(opened[0]!.body).toContain("`test -f w1.txt` ผ่าน");
   expect(opened[0]!.body).toContain("ต่ำ");
   expect(sh(repo, "git", "status", "--porcelain")).toBe("");
+});
+
+test("workers use the configured workerModel, not the one in the assign", async () => {
+  const { p, task } = setup();
+  store.saveConfig({ workerModel: "haiku" });
+  const { openPr } = prs();
+  const { agent } = cast([assign([step("1", { model: "opus" })])]);
+  await new Flow(task, p, { agent, openPr }).start();
+  expect(current(task.id).team.members.find((m) => m.id === "w1")?.model).toBe("haiku");
 });
 
 test("independent steps run in parallel worktrees, dependents wait, and everything merges", async () => {

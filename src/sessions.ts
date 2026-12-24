@@ -8,6 +8,8 @@ export interface HookInput {
   agent_type?: string; tool?: string; edited?: boolean; background_tasks?: { type?: string; status?: string }[];
   /** plugin รุ่นที่ส่ง PreToolUse ครบ จึงให้ทำแบบ Orchestrator ได้ */
   orchestrates?: boolean;
+  /** เปิดด้วย `stili work` */
+  worker?: boolean;
 }
 /** subagent ที่ claude ใน terminal เปิด */
 export interface Sub {
@@ -23,7 +25,7 @@ export interface Spawn { title: string; type: string; parent?: string; model?: s
 export interface Ruled { behavior: "allow" | "deny" | "ask"; reason: string; answered: (allow: boolean) => void }
 export interface Listed { sessionId: string; cwd: string; kind: string; pid?: number; name?: string; status?: string; waitingFor?: string }
 export interface TermMessage { text: string; sent: boolean }
-interface Ask { id: string; sessionId: string; agentId?: string; tool: string; input: any; at: number; note?: string; answered?: (allow: boolean) => void; resolve: (o: object | null) => void }
+interface Ask { id: string; sessionId: string; agentId?: string; tool: string; input: any; at: number; note?: string; answered?: (allow: boolean) => void; resolve: (o: object | null) => void; waited?: boolean }
 
 /** claude รายงานว่าว่างนานเกินนี้ทั้งที่ไม่มี Stop แปลว่าถูกขัดจังหวะใน terminal */
 const INTERRUPTED_AFTER_MS = 15_000;
@@ -34,10 +36,14 @@ interface Hooked {
   /** รอบนี้ยังไม่ได้แจ้งว่าเป็นงาน */
   idleTurn?: boolean;
   orchestrates?: boolean;
+  worker?: boolean;
 }
 const STOP = { continue: false, stopReason: "ผู้ใช้สั่งหยุดจากบอร์ด stili" };
 
-/** คำตอบจาก terminal ไม่แจ้ง hook ที่รออยู่ ถ้า claude ไม่ได้รออะไรแล้วเกินเวลานี้ ถือว่าตอบไปแล้ว */
+/**
+ * คำตอบจาก terminal ไม่แจ้ง hook ที่รออยู่ ถ้าเคยรายงานว่ารอแล้วเลิกรอเกินเวลานี้ ถือว่าตอบไปแล้ว
+ * คำขอของ subagent เบื้องหลังอาจไม่ถูกรายงานว่ารอเลย จึงปิดจากสถานะอย่างเดียวไม่ได้
+ */
 const ANSWERED_AFTER_MS = 8000;
 
 async function claudeAgents(configDir: string): Promise<Listed[]> {
@@ -63,6 +69,8 @@ export class Terminals {
   /** session ที่สั่งหยุดไว้ จนกว่าจะมีคำสั่งใหม่ */
   private halted = new Set<string>();
   private refreshing = false;
+  /** อ่านรายชื่อ session สำเร็จครบแล้วอย่างน้อยหนึ่งรอบ ก่อนหน้านั้นห้ามถือว่า session ที่ไม่เห็นปิดไปแล้ว */
+  loaded = false;
   private seq = 0;
   private last = "";
 
@@ -87,16 +95,18 @@ export class Terminals {
     try {
       const skip = this.o.exclude();
       const next: typeof this.listed = new Map();
+      let complete = true;
       const only = store.account();
       for (const configDir of only === undefined ? store.config().configDirs : [only]) {
         // อ่านไม่สำเร็จ ให้ถือรายการเดิม ไม่ใช่ถือว่าทุก session ปิดไปแล้ว
         const rows = await (this.o.list ?? claudeAgents)(configDir)
-          .catch(() => [...this.listed.values()].filter((s) => s.configDir === configDir));
+          .catch(() => { complete = false; return [...this.listed.values()].filter((s) => s.configDir === configDir); });
         for (const r of rows)
           if (r.pid && r.sessionId && !skip.has(r.sessionId) && r.cwd !== store.home()) next.set(r.sessionId, { ...r, configDir });
       }
       const gone = [...this.listed.keys()].filter((id) => !next.has(id) && !skip.has(id));
       this.listed = next;
+      this.loaded ||= complete;
       for (const id of gone) this.end(id);
       for (const [id, h] of this.hooked)
         if (h.busy && next.get(id)?.status === "idle" && Date.now() - h.since > INTERRUPTED_AFTER_MS) {
@@ -105,7 +115,8 @@ export class Terminals {
         }
       for (const a of this.asks.values()) {
         const status = next.get(a.sessionId)?.status;
-        if (status && status !== "waiting" && Date.now() - a.at > ANSWERED_AFTER_MS) this.close(a, null);
+        if (status === "waiting") a.waited = true;
+        else if (status && a.waited && Date.now() - a.at > ANSWERED_AFTER_MS) this.close(a, null);
       }
       this.publish();
     } finally {
@@ -130,13 +141,13 @@ export class Terminals {
         sessionId, cwd: l?.cwd ?? h?.cwd ?? "", kind: l?.kind ?? "interactive", name: l?.name, status: l?.status,
         waitingFor: l?.waitingFor, hooked: !!h, lastText: h?.lastText, messages: this.inbox.get(sessionId) ?? [],
         linked: this.waiters.has(sessionId), prompt: h?.prompt, working: h?.busy ?? l?.status === "busy",
-        agents: this.subs.get(sessionId) ?? [], accepts: !off.includes(sessionId),
+        agents: this.subs.get(sessionId) ?? [], accepts: !off.includes(sessionId), worker: !!h?.worker,
       };
     }).sort((a, b) => a.cwd.localeCompare(b.cwd));
   }
 
   get questions() {
-    return [...this.asks.values()].map(({ resolve, at, agentId, answered, ...a }) => a);
+    return [...this.asks.values()].map(({ resolve, at, agentId, answered, waited, ...a }) => a);
   }
 
   /** เริ่มงานใหม่ ล้างรายการ subagent ของงานก่อน */
@@ -232,12 +243,15 @@ export class Terminals {
   }
 
   /** hook รอข้อความ คืน null เมื่อครบเวลาหรือมีตัวใหม่มาแทน */
-  wake(sessionId: string, cwd: string, signal: AbortSignal, holdMs: number, event?: string): Promise<{ message: string | null; done?: boolean }> {
+  wake(sessionId: string, cwd: string, signal: AbortSignal, holdMs: number, event?: string, flags: { orchestrates?: boolean; worker?: boolean } = {}): Promise<{ message: string | null; done?: boolean }> {
     // ระหว่างรอบใช้แค่เติมตัวรอที่ขาด (หลังถูกสั่งหยุดจะไม่มี Stop มาเติมให้)
     const midTurn = event === "PostToolBatch";
     if (midTurn && this.waiters.has(sessionId)) return Promise.resolve({ message: null, done: true });
     const h = this.hooked.get(sessionId);
-    this.hooked.set(sessionId, { ...h, cwd: cwd || h?.cwd || "", since: h?.since ?? Date.now() });
+    this.hooked.set(sessionId, {
+      ...h, cwd: cwd || h?.cwd || "", since: h?.since ?? Date.now(),
+      orchestrates: flags.orchestrates ?? h?.orchestrates, worker: flags.worker ?? h?.worker,
+    });
     this.waiters.get(sessionId)?.(null);
     const queued = midTurn ? [] : (this.inbox.get(sessionId) ?? []).filter((m) => !m.sent);
     if (queued.length) {
@@ -312,6 +326,7 @@ export class Terminals {
       ...known, cwd: input.cwd ?? known?.cwd ?? "", since: known?.since ?? Date.now(),
       lastText: (input.agent_id ? undefined : input.last_assistant_message?.slice(-4000)) ?? known?.lastText,
       orchestrates: input.orchestrates ?? known?.orchestrates,
+      worker: input.worker ?? known?.worker,
     });
     // รายงานจาก subagent และงานเบื้องหลังเข้ามาเป็น prompt แต่ไม่ใช่สิ่งที่ผู้ใช้พิมพ์
     const notification = /^\s*<(task-notification|agent-message|teammate-message)/.test(input.prompt ?? "");
@@ -360,8 +375,8 @@ export class Terminals {
       if (this.halted.has(sid)) return reply({ behavior: "deny", message: STOP.stopReason });
       if (ruled?.behavior === "allow") return reply({ behavior: "allow" });
       if (ruled?.behavior === "deny") return reply({ behavior: "deny", message: `stili ปฏิเสธ: ${ruled.reason}` });
-      // ไม่มีใครเปิดหน้าเว็บ ไม่ต้องให้ hook ค้าง
-      if (!watching) return null;
+      // ไม่มีใครเปิดหน้าเว็บ ไม่ต้องให้ hook ค้าง ยกเว้นคนงานที่ตอบได้จาก `stili asks`
+      if (!watching && !this.hooked.get(sid)?.worker) return null;
       return new Promise((resolve) => {
         const a: Ask = { id: `t${++this.seq}`, sessionId: sid, agentId: input.agent_id, tool: String(input.tool_name), input: input.tool_input ?? {}, at: Date.now(), note: ruled?.reason, answered: ruled?.answered, resolve };
         this.asks.set(a.id, a);

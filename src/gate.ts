@@ -47,6 +47,7 @@ export function gate(job: Job, input: HookInput, agents: Sub[], pending: Spawn[]
   }
 
   if (tool !== "Agent" || !job.orchestrate) return null;
+  if (job.task.mode === "plan") return { deny: "โหมดวางแผน รอผู้ใช้อนุมัติแผนก่อน" };
   const type = String(given.subagent_type ?? "");
   if (given.name) return { deny: "ห้ามสร้าง teammate อย่าใส่ name ใช้ subagent เท่านั้น" };
   const busy = (list: (Sub | Spawn)[]) => list.filter((a) => !("status" in a) || a.status === "doing");

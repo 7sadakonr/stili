@@ -9,6 +9,7 @@ import { decide, safeCommand } from "./policy";
 import { INTERVIEW, intro, review, system } from "./prompts";
 import * as store from "./store";
 import type { Member } from "./teams";
+import { ownText, rejoin } from "./waiting";
 import { parseReview, parseVerdict, type Verdict } from "./verdict";
 
 export interface Pending { id: string; taskId: string; role: string; tool: string; input: any; note?: string }
@@ -57,6 +58,8 @@ export class Run {
   protected canAsk = false;
   private edited = false;
   private failures = 0;
+  /** มี agent ตอบแล้วอย่างน้อยหนึ่งครั้ง */
+  private replied = false;
   private lastFailure = "";
   private checking = new Set<ReturnType<typeof Bun.spawn>>();
 
@@ -180,7 +183,9 @@ export class Run {
 
   protected async turn(id: string, text: string): Promise<string> {
     if (this.stopped) throw new Error(this.stopped);
-    return this.agent(id).ask(text);
+    const reply = await this.agent(id).ask(text);
+    this.replied = true;
+    return reply;
   }
 
   protected update(patch: Partial<store.Task>) {
@@ -290,7 +295,8 @@ export class Run {
       const reply = await this.turn(this.lead.id, next);
       this.canAsk = false;
       const v = parseVerdict(reply);
-      if (!v) {
+      // ทีมที่ผู้ใช้จัดเองไม่มี wait
+      if (!v || v.action === "wait") {
         if (++badReplies > 1) return this.finish("escalated", { reason: `${this.lead.name} ตอบผิดรูปแบบ` });
         next = "อ่านคำสั่งไม่ได้ จบคำตอบด้วยบล็อก ```json ตามรูปแบบที่กำหนด";
         continue;
@@ -342,17 +348,30 @@ export class Run {
       if (this.activeMs >= maxMinutes * 60_000) this.stop(`เกินเพดาน ${maxMinutes} นาที`);
     }, tickMs);
     const followup = this.task.followup;
-    const resumed = !!followup?.resume;
+    const wait = this.task.wait;
+    const resumed = !!followup?.resume && !wait;
     let target = this.lead;
+    let said = followup?.text;
     try {
       this.update({ status: "running", reason: undefined, followup: undefined, waitUntil: undefined, round: resumed ? this.task.round : 0 });
       this.ws = await this.deps.prepare(this.project, this.task);
       this.update({ ws: this.ws });
 
+      let own = said;
+      if (wait) {
+        const r = await rejoin(this.project, { wait, waited: this.task.waited, followup }, this.ws);
+        // ถูกหยุดระหว่างรวม คง wait ไว้ให้รอบหน้ารวมใหม่
+        if (this.stopped) throw new Error(this.stopped);
+        own = ownText({ wait, followup });
+        said = r.text;
+        this.ws = r.ws;
+        this.update({ ws: r.ws, wait: undefined });
+        this.note(r.text);
+      }
+
       const solo = this.members.length === 1;
       target = this.member(followup?.member ?? "") ?? this.lead;
-      const said = followup?.text;
-      if (said && !resumed) this.log({ role: target.id, kind: "user", text: said });
+      if (own && !resumed) this.log({ role: target.id, kind: "user", text: own });
       // คุยต่อโดยไม่มี session เดิม ต้องเล่างานให้ฟังใหม่
       let first = !said ? intro(this.task, store.memory(this.project))
         : this.task.sessions[target.id] ? said
@@ -370,7 +389,8 @@ export class Run {
       if (e instanceof RateLimited && e.until && !this.stopped) {
         const until = e.until + 60_000;
         // ข้อความของผู้ใช้ที่ยังไม่ถึง agent ต้องส่งใหม่ ไม่ใช่ทิ้ง
-        const keep = followup && !resumed && !this.task.sessions[target.id] ? followup : { member: target.id, text: CONTINUE, resume: true };
+        const keep = wait && said && !this.task.wait && !this.replied ? { member: target.id, text: said }
+          : followup && !resumed && !this.task.sessions[target.id] ? followup : { member: target.id, text: CONTINUE, resume: true };
         this.note(`ติด limit จะทำต่อเองเวลา ${new Date(until).toLocaleTimeString("th-TH", { hour: "2-digit", minute: "2-digit" })}`);
         this.update({ status: "queued", waitUntil: until, followup: keep });
       } else {

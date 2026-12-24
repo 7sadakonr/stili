@@ -1,19 +1,22 @@
 // งานที่ claude ใน terminal ทำ: มันเป็น Orchestrator และแตก subagent ให้คุณดู ส่วน stili ตรวจ commit และเปิด PR
-import { openFound } from "./cards";
+import { openCard, openFound } from "./cards";
 import { PLAN_FORMAT, planPath, REVIEWER, WORKER } from "./gate";
 import * as git from "./git";
 import { blockedCommand } from "./guard";
-import { extras } from "./prompts";
+import { extras, GOAL, INTERVIEW, WAIT, WAIT_RULE } from "./prompts";
 import { runShell, type Deps } from "./runner";
 import * as store from "./store";
-import { parseVerdict, WORKER_ROLES } from "./verdict";
+import { ordered, parseVerdict, WORKER_ROLES } from "./verdict";
+import { decide, rejoin } from "./waiting";
 
 const MAX_CHECKS = 3;
 
 const ending = `เมื่อจบ ตอบโดยมีบล็อก \`\`\`json หนึ่งบล็อกท้ายคำตอบเสมอ เลือกหนึ่งอย่าง:
 {"action":"done","title":"หัวข้อ commit/PR","summary":"ทำอะไรไป และตรวจอย่างไรได้ผลอย่างไร","risk":"สิ่งที่อาจพังและวิธีย้อน","checks":["bun test"],"found":[{"title":"บั๊กหรืองานนอกขอบเขตที่เจอ","body":"รายละเอียด","priority":3}]}
 {"action":"needs_info","questions":["คำถาม"]}
+${WAIT}
 {"action":"escalate","reason":"ทำไม่ได้เพราะอะไร"}
+${WAIT_RULE}
 checks คือคำสั่ง shell จริงที่ stili จะรันซ้ำเอง (เทสต์หรือ build ของโปรเจกต์ที่จบเอง) ห้ามใส่คำอธิบาย ไม่มีให้ใส่ []`;
 
 const where = (ws: store.Workspace | undefined) => (ws?.branch
@@ -25,27 +28,39 @@ const orchestrate = (root: string) => `- คุณคือ Orchestrator: อ่
 - ก่อนอื่นเขียนแผนด้วย Write ลง ${planPath(root)} เป็น JSON ล้วน:
 ${PLAN_FORMAT}
   checks คือคำสั่งตรวจที่ stili จะรันซ้ำตอนปิดงาน ใส่เฉพาะที่โปรเจกต์นี้มีจริงหรืองานนี้จะสร้างให้มี ไม่มีใส่ [] เปลี่ยนใจให้เขียนแผนใหม่
-  role คือ ${WORKER_ROLES.join(", ")} model คือ haiku (งานง่าย), sonnet (ทั่วไป), opus (งานยาก) งานที่แก้ไฟล์เดียวกันต้องต่อคิวด้วย after
+  คุณคิดและวางแผน worker ลงมือตามแผน: อ่านโค้ดจริงและตัดสินใจเรื่องการออกแบบให้จบก่อน instructions ต้องบอกไฟล์ พฤติกรรมที่ต้องการ กรณีขอบ สิ่งที่ห้ามแตะ และวิธีตรวจ
+  role คือ ${WORKER_ROLES.join(", ")} model ใส่ "${store.config().workerModel}" ทุกงาน งานยากให้แตกเป็นขั้นที่ชัดเจน งานที่แก้ไฟล์เดียวกันต้องต่อคิวด้วย after
 - สร้าง worker หนึ่งตัวต่อหนึ่งงานย่อยด้วย Agent tool: subagent_type "${WORKER}", model ตามแผน, description "w1 <ชื่องาน>" ใส่ instructions, accept และ path เต็มของโฟลเดอร์งานในคำสั่ง พร้อมกันไม่เกิน ${store.teamSize()} ตัว worker แตกทีมย่อยเองได้ถ้างานใหญ่
-- worker เสร็จแล้วให้ตรวจด้วย subagent_type "${REVIEWER}", description "ตรวจ w1" บอก accept และ path ไม่ผ่านให้สร้าง worker w1 ใหม่แก้ตามเหตุผล ไม่ผ่าน 3 ครั้งให้ escalate
+- worker เสร็จแล้วให้ตรวจด้วย subagent_type "${REVIEWER}", model "${store.config().reviewerModel}", description "ตรวจ w1" บอก accept และ path ไม่ผ่านให้สร้าง worker w1 ใหม่แก้ตามเหตุผล ไม่ผ่าน 3 ครั้งให้ escalate
 - ปิดงานได้ต่อเมื่อทุกงานย่อยผ่านการตรวจแล้ว ห้ามใช้ agent ชนิดอื่นหรือ teammate`;
 
-const loose = () => `- คุณคือ Orchestrator: อ่านโค้ด แบ่งงาน แล้วใช้ Agent tool สร้าง subagent ทำแต่ละส่วน พร้อมกันไม่เกิน ${store.teamSize()} ตัว ตั้ง description ว่า "ลูกทีม 1: <งาน>" ห้ามให้สองตัวแก้ไฟล์เดียวกัน และบอก path เต็มของโฟลเดอร์งานในคำสั่งของทุกตัว
-- ทำครบแล้วใช้ subagent อีกตัว description "ผู้ตรวจ" ตรวจเทียบกับคำสั่งงานโดยรันและอ่านผลจริง ไม่ผ่านให้แก้`;
+const loose = () => `- คุณคือ Orchestrator: อ่านโค้ด แบ่งงาน แล้วใช้ Agent tool สร้าง subagent ทำแต่ละส่วน พร้อมกันไม่เกิน ${store.teamSize()} ตัว ตั้ง parameter model ของ Agent tool เป็น "${store.config().workerModel}" ตั้ง description ว่า "ลูกทีม 1: <งาน>" ห้ามให้สองตัวแก้ไฟล์เดียวกัน และบอก path เต็มของโฟลเดอร์งานในคำสั่งของทุกตัว
+- ทำครบแล้วใช้ subagent อีกตัว description "ผู้ตรวจ" ตั้ง parameter model เป็น "${store.config().reviewerModel}" ตรวจเทียบกับคำสั่งงานโดยรันและอ่านผลจริง ไม่ผ่านให้แก้`;
 
 /** ข้อความแรกที่ส่งเข้า terminal */
 export function brief(p: store.Project, t: store.Task): string {
   if (t.adopted) return t.body;
+  if (t.mode === "goal") return `งาน ${store.taskKey(p, t)}: ${t.title}\n\n${t.body}${extras(t)}\n\nทำในโฟลเดอร์ ${t.ws?.dir ?? p.path} ห้ามแก้ไฟล์\n\n${GOAL}`;
   return `งาน ${store.taskKey(p, t)}: ${t.title}
 
 ${t.body}${extras(t)}
 
 # วิธีทำ
 - ${where(t.ws)}
-${t.orchestrated ? orchestrate(t.ws?.dir ?? p.path) : loose()}
+${t.orchestrated && !t.syncing ? orchestrate(t.ws?.dir ?? p.path) : loose()}${t.mode === "plan" ? PLAN_ONLY : ""}${t.interview ? `\n- ${INTERVIEW}` : ""}
 - เรื่องที่เดาได้ให้เดาแล้วบอกใน summary
 
 ${ending}`;
+}
+
+const PLAN_ONLY = `\n- โหมดวางแผน: เขียนแผนลง plan.json แล้วจบด้วย {"action":"done","title":"แผน","summary":"สรุปแผน"} ห้ามสร้าง worker หรือแก้ไฟล์จนกว่าผู้ใช้จะอนุมัติ`;
+
+/** คำสั่งงานให้ session ที่ยังไม่เคยเห็นการ์ดใบนี้ ซึ่งเคยเริ่มไปแล้ว */
+export function resume(p: store.Project, t: store.Task, more: string): string {
+  return `${brief(p, t)}
+
+# งานนี้เคยเริ่มแล้ว
+ดู git status และ git log ในโฟลเดอร์งานก่อน แล้วทำต่อจากที่ค้าง${t.summary?.result ? `\nคำตอบล่าสุด:\n${t.summary.result.slice(-1500)}` : ""}${more ? `\n\n${more}` : ""}`;
 }
 
 /** ข้อความต่อจากเดิม session อาจผ่านงานอื่นมาแล้ว จึงบอกโฟลเดอร์ซ้ำ */
@@ -75,14 +90,27 @@ export async function settle(ctx: Context, task: store.Task, last: string): Prom
     ctx.changed();
     return true;
   };
-  const stuck = (reason: string, awaiting?: "cli") => {
-    if (move({ status: "escalated", reason, awaiting })) ctx.notify(`ต้องให้คนดู: ${task.title}`);
+  const stuck = (reason: string, awaiting?: "cli", patch: Partial<store.Task> = {}) => {
+    if (move({ ...patch, status: "escalated", reason, awaiting })) ctx.notify(`ต้องให้คนดู: ${task.title}`);
   };
   const v = parseVerdict(last);
   const summary = (result: string) => ({ doing: "-", result: result || "(ไม่มีข้อความ)", failed: "-" });
+  if (v && v.action !== "wait" && task.waitErrors) move({ waitErrors: undefined });
+  if (task.mode === "goal" && v?.action === "cards") {
+    const ids = new Map<string, string>();
+    if (!still()) return;
+    for (const c of ordered(v.cards)!) ids.set(c.id, openCard(p, task, c, "goal", c.after.map((a) => ids.get(a)!)).id);
+    move({ status: "closed", reason: `แตกเป็น ${v.cards.length} การ์ดแล้ว`, followup: undefined, awaiting: undefined });
+    return;
+  }
+  if (task.mode === "plan" && (v?.action === "done" || v?.action === "plan") && store.findTask(task.id)?.steps?.length) {
+    move({ status: "escalated", awaiting: "plan", summary: summary(last), reason: "แผนพร้อมแล้ว กด \"ทำตามแผน\" เพื่อเริ่ม หรือส่งข้อความให้แก้แผน" });
+    ctx.notify(`แผนพร้อม: ${task.title}`);
+    return;
+  }
   if (v?.action === "needs_info") return stuck(`ต้องการข้อมูลเพิ่ม (ตอบในช่องข้อความ)\n${v.questions.map((q) => `- ${q}`).join("\n")}`, "cli");
   if (v?.action === "escalate") return stuck(v.reason, "cli");
-  if (v?.action !== "done") {
+  if (v?.action !== "done" && v?.action !== "wait") {
     move({ summary: summary(last) });
     return stuck("claude จบรอบโดยยังไม่สรุปงาน ดูคำตอบล่าสุดแล้วส่งข้อความต่อ หรือคุยต่อใน terminal", "cli");
   }
@@ -98,6 +126,24 @@ export async function settle(ctx: Context, task: store.Task, last: string): Prom
     }
   }
   try {
+    if (v.action === "wait") {
+      if (!still()) return;
+      const now = store.findTask(task.id)!;
+      const d = decide(p, now, v);
+      if (d.kind === "escalate") return stuck(d.reason, "cli", d.patch);
+      // การ์ดที่รออยู่ในคิวไม่กัน session จึงรับงานอื่นได้
+      if (d.kind === "wait") { move(d.patch); return; }
+      const running = { ...d.patch, status: "running" as const, awaiting: undefined, reason: undefined };
+      if (d.kind === "retry") {
+        if (move(running)) ctx.say(sid!, again(p, now, d.text));
+        return;
+      }
+      const r = await rejoin(p, { wait: d.wait, waited: d.patch.waited }, now.ws!);
+      // รวมแล้ว from ต้องตรงกับ worktree แม้การ์ดถูกย้ายไประหว่างนั้น
+      store.updateTask(task.id, { ws: r.ws });
+      if (move(running)) ctx.say(sid!, again(p, { ...now, ws: r.ws }, r.text));
+      return;
+    }
     const results: string[] = [];
     let checks = task.checks;
     const ws = task.ws;

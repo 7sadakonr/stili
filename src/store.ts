@@ -49,6 +49,12 @@ export interface Task {
   /** ลำดับในคอลัมน์ */
   order?: number;
   blockedBy?: string[];
+  /** agent สั่งรอการ์ดอื่น (รหัสแบบ STI-7) มีค่าตั้งแต่สั่งรอจนกลับมาเริ่มทำ */
+  wait?: { for: string[]; reason: string };
+  /** id การ์ดที่เคยขอรอแล้ว กันวนไม่จบ */
+  waited?: string[];
+  /** ขอรอผิดกี่ครั้งติดกัน */
+  waitErrors?: number;
   steps?: Step[];
   checks?: string[]; setup?: string;
   /** ยอด branch หลักที่เคยรวมเข้าการ์ดนี้ ไม่ลองซ้ำกับยอดเดิม */
@@ -83,6 +89,8 @@ export interface Task {
   routed?: boolean;
   /** claude ใน terminal ทำแบบ Orchestrator → worker และปิดงานได้เมื่อตรวจผ่านครบ */
   orchestrated?: boolean;
+  /** session ล่าสุดที่ได้คำสั่งงานนี้ ตัวใหม่ต้องได้คำสั่งเต็ม */
+  seenBy?: string;
   /** คำขอสิทธิ์ที่ Permission agent หรือคุณตัดสินแล้ว */
   permissions?: Permit[];
 }
@@ -94,9 +102,13 @@ export interface Config {
   maxTasks: number; compact: number; summarizerModel: string;
   claudeConfigDir?: string;
   advisorModel: string;
+  /** model ของลูกทีมที่ Orchestrator สร้าง */
+  workerModel: string;
   reviewerModel: string;
   /** ลูกทีมที่ทำพร้อมกันได้ต่อหนึ่งงาน */
   teamSize: number;
+  /** "tabs": งานของทีม AI ไปที่แท็บ `stili work` เท่านั้น ไม่รันเบื้องหลังเอง */
+  run: "auto" | "tabs";
   /** model ของ Permission agent */
   permissionModel: string;
   /** เปิด claude ใน terminal แล้วเปิด server และเพิ่มโปรเจกต์ให้เอง */
@@ -125,7 +137,7 @@ export function writeJson(file: string, value: unknown) {
   renameSync(tmp, file);
 }
 
-const DEFAULTS: Config = { maxTasks: 4, compact: 400_000, summarizerModel: "haiku", advisorModel: "opus", reviewerModel: "sonnet", teamSize: 3, permissionModel: "haiku", configDirs: [""], autoStart: true };
+const DEFAULTS: Config = { maxTasks: 4, compact: 400_000, summarizerModel: "haiku", advisorModel: "opus", workerModel: "sonnet", reviewerModel: "sonnet", teamSize: 3, permissionModel: "haiku", run: "auto", configDirs: [""], autoStart: true };
 export function config(): Config {
   return { ...DEFAULTS, ...readJson<Partial<Config>>(join(home(), "config.json"), {}) };
 }

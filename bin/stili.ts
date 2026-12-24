@@ -1,7 +1,8 @@
 #!/usr/bin/env bun
-import { openSync, mkdirSync, unlinkSync } from "node:fs";
+import { existsSync, openSync, mkdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import * as store from "../src/store";
+import * as tty from "../src/tty";
 
 const serverFile = () => join(store.home(), "server.json");
 type Info = { pid: number; port: number; token: string };
@@ -59,6 +60,7 @@ async function hook() {
       source: i.source, tool_name: i.tool_name,
       tool_input: i.hook_event_name === "PreToolUse" ? before(i.tool_input) : i.tool_input,
       orchestrates: true,
+      worker: process.env.STILI_WORKER === "1",
       // บล็อกสรุปผลอยู่ท้ายคำตอบ จึงเก็บจากท้าย
       last_assistant_message: i.last_assistant_message?.slice(-6000),
       agent_type: i.agent_type,
@@ -88,7 +90,7 @@ async function wake() {
       const res = await fetch(`http://127.0.0.1:${info.port}/api/wake`, {
         method: "POST",
         headers: { authorization: `Bearer ${info.token}`, "content-type": "application/json" },
-        body: JSON.stringify({ hook_event_name: i.hook_event_name, session_id: i.session_id, cwd: i.cwd, config_dir: process.env.CLAUDE_CONFIG_DIR ?? "" }),
+        body: JSON.stringify({ orchestrates: true, worker: process.env.STILI_WORKER === "1", hook_event_name: i.hook_event_name, session_id: i.session_id, cwd: i.cwd, config_dir: process.env.CLAUDE_CONFIG_DIR ?? "" }),
         signal: AbortSignal.timeout(280_000),
       });
       if (res.ok) {
@@ -103,11 +105,39 @@ async function wake() {
   }
 }
 
+/** เปิด claude ตัวจริงในแท็บนี้ให้เป็นคนงานของบอร์ด */
+async function work(extra: string[]) {
+  const p = store.addProject(process.cwd(), { gitOnly: true });
+  await ensureServer();
+  const env = Object.fromEntries(Object.entries(process.env).filter(
+    ([k, v]) => v !== undefined && k !== "STILI_AGENT" && !(process.env.CLAUDECODE && (k === "CLAUDECODE" || k.startsWith("CLAUDE_CODE_"))),
+  )) as Record<string, string>;
+  env.STILI_WORKER = "1";
+  const only = store.account();
+  if (only === "") delete env.CLAUDE_CONFIG_DIR;
+  else if (only) env.CLAUDE_CONFIG_DIR = only;
+  store.rememberConfigDir(env.CLAUDE_CONFIG_DIR ?? "");
+  // Arctri ติด hook ของตัวเองผ่านฟังก์ชัน claude ใน shell ซึ่งเราไม่ได้เรียกผ่าน
+  const arctri = [
+    ...(env.ARCTRI_CLAUDE_SETTINGS && existsSync(env.ARCTRI_CLAUDE_SETTINGS) ? ["--settings", env.ARCTRI_CLAUDE_SETTINGS] : []),
+    ...(env.ARCTRI_CLAUDE_SETTINGS && env.ARCTRI_MCP_CONFIG ? [`--mcp-config=${env.ARCTRI_MCP_CONFIG}`] : []),
+  ];
+  console.log(`stili: คนงานของ ${p.name} การ์ดในคิวจะเข้ามาที่แท็บนี้ (ออกด้วย /exit)`);
+  const child = Bun.spawn([process.env.STILI_CLAUDE ?? "claude", "--permission-mode", "acceptEdits", ...arctri, ...extra], { env, stdio: ["inherit", "inherit", "inherit"] });
+  // Ctrl+C เป็นของ claude
+  process.on("SIGINT", () => {});
+  process.exit(await child.exited);
+}
+
 async function main([cmd, ...args]: string[]) {
   if (cmd === "hook") {
     await hook().catch(() => {});
   } else if (cmd === "wake") {
     await wake().catch(() => {});
+  } else if (cmd === "work") {
+    await work(args);
+  } else if (tty.has(cmd, args)) {
+    await tty.run(cmd!, args, await alive());
   } else if (cmd === "serve") {
     const { createServer } = await import("../src/server");
     const info = { pid: process.pid, port: Number(flag(args, "--port") ?? process.env.STILI_PORT ?? 4777), token: store.token() };
@@ -161,14 +191,14 @@ async function main([cmd, ...args]: string[]) {
       for (const t of store.tasks(p).slice(-15))
         console.log(`  ${t.status.padEnd(9)} [${t.team.name}] ${t.title}${t.prUrl ? ` ${t.prUrl}` : t.reason ? ` — ${t.reason}` : t.ws?.branch ? ` (${t.ws.branch})` : ""}`);
     }
-  } else if (cmd === "stop") {
+  } else if (cmd === "stop" && !args.length) {
     const info = await alive();
     if (!info) return console.log("server ไม่ได้เปิดอยู่");
     process.kill(info.pid, "SIGTERM");
     unlinkSync(serverFile());
     console.log("ปิด server แล้ว");
   } else {
-    console.log("ใช้: stili open|serve|run|add|status|stop");
+    console.log(`ใช้: stili open|serve|run|add|status|stop\n${tty.HELP}`);
   }
 }
 

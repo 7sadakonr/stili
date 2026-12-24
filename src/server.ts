@@ -14,6 +14,7 @@ import * as sync from "./sync";
 import { summarize } from "./summarizer";
 import * as teams from "./teams";
 import { MODELS, parseReview } from "./verdict";
+import { blockers, rejoin } from "./waiting";
 
 const WEB = join(import.meta.dir, "..", "web");
 const FILES: Record<string, string> = { "/": "index.html", "/app.js": "app.js", "/style.css": "style.css" };
@@ -122,6 +123,11 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     ended: (sid) => {
       for (const t of cliTasks(sid, "running").filter((t) => t.adopted)) finishAdopted(t, "", GONE);
       for (const t of [...cliTasks(sid, "running"), ...cliTasks(sid, "queued")]) {
+        if (t.status === "queued" && t.wait) {
+          store.updateTask(t.id, background(t));
+          changed();
+          continue;
+        }
         // ยังไม่ได้เริ่มและ stili เป็นคนเลือก terminal ให้ รอคิวต่อแล้วเลือกใหม่
         store.updateTask(t.id, t.status === "queued" && t.routed ? unassigned(t)
           : { status: "stopped", reason: "claude ใน terminal ถูกปิดก่อนงานเสร็จ", followup: undefined, ...(t.routed ? unassigned(t) : {}) });
@@ -212,6 +218,15 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     followup: t.followup && { member: t.team.members.find((m) => m.lead)!.id, text: t.followup.text },
   });
 
+  /** งานของ terminal ที่ปิดไปแล้วให้ทีมเบื้องหลังทำต่อใน worktree เดิม */
+  function background(t: store.Task, text = t.followup?.text): Partial<store.Task> {
+    const team = t.auto ? t.team : teams.autoTeam();
+    return {
+      session: undefined, routed: false, steps: undefined, auto: true, team,
+      followup: text ? { member: team.members.find((m) => m.lead)!.id, text } : undefined,
+    };
+  }
+
   const cliTasks = (sid: string, status: store.Status) => store.allTasks().filter((t) => t.session === sid && t.status === status);
 
   const delivering = new Set<string>();
@@ -221,20 +236,39 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     if (delivering.has(sid) || cliTasks(sid, "running").length || !terminals.ready(sid)) return;
     const p = store.project(t.projectId)!;
     delivering.add(sid);
-    try {
-      const ws = t.ws ?? await prepare(p, t);
+    // ระหว่างเตรียมโฟลเดอร์ การ์ดอาจถูกลากออกไปแล้ว
+    const mine = () => {
       const now = store.findTask(t.id);
-      // ระหว่างเตรียมโฟลเดอร์ การ์ดอาจถูกลากออกไปแล้ว
-      if (now?.status !== "queued" || now.session !== sid) return;
+      return now?.status === "queued" && now.session === sid ? now : undefined;
+    };
+    try {
+      let ws = t.ws ?? await prepare(p, t);
+      let now = mine();
+      if (!now) return;
+      let text = now.followup?.text;
+      if (now.wait) {
+        // กันไม่ให้ทีมเบื้องหลังเริ่มใน worktree นี้ระหว่างรวม
+        updating.add(t.id);
+        const r = await rejoin(p, { wait: now.wait, waited: now.waited, followup: now.followup }, ws).finally(() => updating.delete(t.id));
+        ({ ws, text } = r);
+        store.updateTask(t.id, { ws });
+        now = mine();
+        if (!now) return;
+      }
       now.ws = ws;
       // session ที่ยังไม่ reload plugin ใช้คำสั่งงานแบบเดิม
-      now.orchestrated = terminals.orchestrates(sid);
+      now.orchestrated = terminals.orchestrates(sid) && now.mode !== "goal";
       terminals.reset(sid);
-      if (terminals.push(sid, now.followup ? cli.again(p, now, now.followup.text) : cli.brief(p, now))) {
-        store.updateTask(t.id, { orchestrated: now.orchestrated, status: "running", ws, round: 0, reason: undefined, followup: undefined, startNow: false, manual: false, awaiting: undefined, ...(now.followup ? {} : { steps: undefined }) });
+      // ตัวใหม่ที่รับงานต่อต้องได้คำสั่งเต็ม ตัวเดิมได้แค่ข้อความต่อ
+      const same = now.adopted || now.seenBy === sid;
+      const started = !!t.ws || !!now.summary;
+      const message = text && same ? cli.again(p, now, text) : !same && started ? cli.resume(p, now, text === CONTINUE ? "" : text ?? "") : cli.brief(p, now);
+      if (terminals.push(sid, message)) {
+        store.updateTask(t.id, { orchestrated: now.orchestrated, seenBy: sid, status: "running", ws, round: 0, reason: undefined, followup: undefined, startNow: false, manual: false, awaiting: undefined, wait: undefined, ...(text && same ? {} : { steps: undefined }) });
         changed();
       }
     } catch (e) {
+      if (!mine()) return;
       store.updateTask(t.id, { status: "escalated", reason: (e as Error).message });
       changed();
     } finally {
@@ -242,13 +276,20 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     }
   }
 
-  /** งานใหม่ของทีม AI ไปให้ claude ใน terminal ที่ว่างก่อน ไม่มีค่อยใช้ทีมเบื้องหลัง */
+  const tabs = () => store.config().run === "tabs";
+  /** งานที่ต้องรอแท็บคนงาน ไม่เปิดเป็น agent เบื้องหลังเอง */
+  const forTabs = (t: store.Task) => tabs() && !!t.auto && !t.background;
+
+  /** งานของทีม AI ไปให้ claude ใน terminal ที่ว่าง แบบ tabs ไปเฉพาะแท็บคนงาน แบบอื่นรับเฉพาะงานใหม่ */
   function route(t: store.Task): string | undefined {
-    if (!t.auto || t.background || t.mode !== "do" && t.mode !== undefined || t.interview || t.place !== "worktree") return;
-    if (t.followup || Object.keys(t.sessions).length || t.steps?.length) return;
+    if (!t.auto || t.background) return;
+    if (!tabs() && (t.mode !== "do" && t.mode !== undefined || t.interview || t.place !== "worktree" || t.wait || t.followup || Object.keys(t.sessions).length || t.steps?.length)) return;
     const p = store.project(t.projectId)!;
-    return terminals.view().find((s) => s.kind === "interactive" && s.cwd && (store.repoRoot(s.cwd) ?? s.cwd) === p.path && s.accepts && terminals.ready(s.sessionId)
-      && !delivering.has(s.sessionId) && !cliTasks(s.sessionId, "running").length)?.sessionId;
+    // โฟลเดอร์จริงแก้ได้ทีละงาน
+    if (t.place === "folder" && store.tasks(p).some((o) => o.status === "running" && o.place === "folder" && !o.adopted)) return;
+    return terminals.view().filter((s) => s.kind === "interactive" && s.cwd && (store.repoRoot(s.cwd) ?? s.cwd) === p.path && s.accepts && terminals.ready(s.sessionId)
+      && (!tabs() || s.worker) && !delivering.has(s.sessionId) && !cliTasks(s.sessionId, "running").length)
+      .sort((a, b) => Number(b.worker) - Number(a.worker))[0]?.sessionId;
   }
 
   const keyed = (p: store.Project) => store.tasks(p).map((t) => ({ ...t, key: store.taskKey(p, t) }));
@@ -296,7 +337,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     for (const p of store.projects()) {
       if (p.autoPick === false) continue;
       const list = store.tasks(p);
-      if (list.some((t) => (t.status === "queued" || t.status === "running") && !t.adopted)) continue;
+      if (list.some((t) => ((t.status === "queued" && !t.wait) || t.status === "running") && !t.adopted)) continue;
       const closed = new Set(list.filter((t) => t.status === "closed").map((t) => t.id));
       const next = list
         .filter((t) => t.status === "backlog" && !t.hold && !t.session && (t.blockedBy ?? []).every((b) => closed.has(b))
@@ -319,7 +360,12 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     for (const t of ready.filter((t) => t.session && !updating.has(t.id)).sort(queueOrder)) {
       // terminal ที่เลือกให้ปิดไปแล้ว หรือไปทำอย่างอื่นก่อนได้รับงาน ปล่อยให้เลือกใหม่
       const sid = t.session!;
-      if (t.routed && (!open.has(sid) || (!t.followup && !delivering.has(sid) && !terminals.ready(sid)))) store.updateTask(t.id, unassigned(t));
+      if (t.wait && !open.has(sid)) {
+        // server ที่เพิ่งเปิดยังไม่รู้ว่า terminal ไหนเปิดอยู่
+        if (!terminals.loaded) continue;
+        store.updateTask(t.id, background(t));
+        changed();
+      } else if (!t.wait && t.routed && (!open.has(sid) || (!t.followup && !delivering.has(sid) && !terminals.ready(sid)))) store.updateTask(t.id, unassigned(t));
       else deliver(t);
     }
     for (let task of ready.filter((t) => !t.session).sort(queueOrder)) {
@@ -329,6 +375,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
         deliver(store.updateTask(task.id, { session: sid, routed: true }));
         continue;
       }
+      if (forTabs(task)) continue;
       if (live.size >= max && !task.startNow) continue;
       // โฟลเดอร์จริงแก้ได้ทีละงาน
       if (task.place === "folder" && [...live.values()].some((l) => l.run.task.projectId === task.projectId && l.run.task.place === "folder")) continue;
@@ -350,13 +397,11 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
   /** ส่งงานแก้ PR เข้าคิวเดิม terminal ที่ปิดไปแล้วเปลี่ยนเป็นทีมเบื้องหลัง */
   function requestFix(t: store.Task, out: Extract<sync.Outcome, { kind: "fix" }>) {
     const gone = !!t.session && !terminals.view().some((s) => s.sessionId === t.session);
-    const moved: Partial<store.Task> = !gone ? {}
-      : { session: undefined, routed: false, steps: undefined, ...(t.auto ? {} : { auto: true, team: teams.autoTeam() }) };
-    const team = moved.team ?? t.team;
-    const member = t.session && !gone ? "cli" : team.members.find((m) => m.lead)!.id;
+    const moved: Partial<store.Task> = gone ? background(t, out.text)
+      : { followup: { member: t.session ? "cli" : t.team.members.find((m) => m.lead)!.id, text: out.text } };
     store.updateTask(t.id, {
       ...moved, status: "queued", ws: out.ws, syncedBase: out.base, syncing: true, round: 0,
-      followup: { member, text: out.text }, reason: undefined, awaiting: undefined, hold: false,
+      reason: undefined, awaiting: undefined, hold: false,
     });
   }
 
@@ -380,7 +425,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
           const out = await sync.update(p, t, still);
           if (out.kind === "same" || !still()) continue;
           // งานที่ต้องใช้ agent ทำทีละใบ ใบอื่นรอรอบถัดไป ส่วนใบที่รวมได้สะอาด push ได้เลย
-          if (out.kind === "fix" && open().some((o) => o.syncing && (o.status === "queued" || o.status === "running"))) {
+          if (out.kind === "fix" && open().some((o) => o.syncing && !o.wait && (o.status === "queued" || o.status === "running"))) {
             if (await git.merging(out.ws.dir)) await git.run(out.ws.dir, ["git", "merge", "--abort"]);
             continue;
           }
@@ -450,7 +495,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       const mine = sessions.filter((s) => (p.git === false ? s.cwd === p.path || s.cwd.startsWith(`${p.path}/`) : store.repoRoot(s.cwd) === p.path));
       return { ...p, keepUp: p.keepUp !== false, autoPick: p.autoPick !== false, sessions: mine.length, busy: mine.some((s) => s.status === "busy") };
     }),
-    settings: { teamSize: store.teamSize(), permissionModel: store.config().permissionModel },
+    settings: { teamSize: store.teamSize(), permissionModel: store.config().permissionModel, run: store.config().run },
     teams: teams.teams(),
     roles: teams.ROLES,
     tasks: projects.flatMap((p) => keyed(p)).map((t) => ({ ...t, pr: t.status === "pr" ? prs.get(t.id) : undefined })).sort(queueOrder),
@@ -465,27 +510,10 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     };
   };
 
-  /** ตรวจว่างานที่รอมีจริง อยู่โปรเจกต์เดียวกัน และไม่รอกันเป็นวง */
-  function blockers(p: store.Project, id: string, input: unknown): string[] {
-    const list = store.tasks(p);
-    const wanted = [...new Set((Array.isArray(input) ? input : []).map(String))];
-    const seen = new Set<string>();
-    const reaches = (from: string): boolean => {
-      if (from === id) return true;
-      if (seen.has(from)) return false;
-      seen.add(from);
-      return (list.find((t) => t.id === from)?.blockedBy ?? []).some(reaches);
-    };
-    for (const b of wanted) {
-      if (!list.some((t) => t.id === b)) throw new Error("ไม่พบงานที่ต้องรอ");
-      if (reaches(b)) throw new Error("งานรอกันเป็นวง");
-    }
-    return wanted;
-  }
-
   /** งานที่เคยเริ่มแล้วทำต่อจากเดิม ไม่เริ่มใหม่ */
   function resumption(t: store.Task): Partial<store.Task> {
-    if (t.routed && !terminals.view().some((s) => s.sessionId === t.session)) return unassigned(t);
+    // การ์ดที่รอการ์ดอื่น tick เป็นคนดูว่า terminal ปิดไปแล้วหรือยัง
+    if (t.routed && !t.wait && !terminals.view().some((s) => s.sessionId === t.session)) return unassigned(t);
     if (t.session || t.followup || !(Object.keys(t.sessions).length || t.steps?.length)) return {};
     return { followup: { member: t.team.members.find((m) => m.lead)!.id, text: CONTINUE, resume: true } };
   }
@@ -522,6 +550,8 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
         return json({ needsText: true, merged });
       }
     }
+    // อนุมัติแผนของ claude ใน terminal: ให้ตัวเดิมทำต่อ งานย่อยบนการ์ดคงไว้
+    const approved = starting && !!task.session && task.mode === "do" && !!task.steps?.length && task.status === "escalated";
     if (!same) {
       if (to !== "running") await halt(task);
       task = store.findTask(task.id)!;
@@ -535,6 +565,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       // ลากแผนที่ทำไว้แล้วมาเริ่ม ถือว่าอนุมัติแผน
       if (starting) Object.assign(patch, resumption(task), { startNow: to === "running", manual: false }, task.mode === "plan" && task.steps?.length ? { mode: "do" } : {});
       else patch.manual = true;
+      if (approved) patch.followup = { member: "cli", text: "แผนได้รับอนุมัติแล้ว สร้าง worker ตามแผนได้เลย" };
       if (to === "backlog") Object.assign(patch, { hold: true, backlogAt: Date.now() }, task.routed ? unassigned(task) : {});
       if (to === "stopped") patch.reason = "ผู้ใช้ย้ายมารอ";
       if (to === "done") patch.reason = "ย้ายมารีวิวเอง";
@@ -563,7 +594,8 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       if (typeof body.config_dir === "string") store.rememberConfigDir(body.config_dir);
       const sid = String(body.session_id ?? "");
       if (!sid) return json({ message: null, done: true });
-      return json(await terminals.wake(sid, String(body.cwd ?? ""), signal, opts.wakeHoldMs ?? 240_000, body.hook_event_name));
+      return json(await terminals.wake(sid, String(body.cwd ?? ""), signal, opts.wakeHoldMs ?? 240_000, body.hook_event_name,
+        { orchestrates: body.orchestrates, worker: body.worker }));
     }
     if (path === "/api/term/message") {
       const text = String(body.text ?? "").trim();
@@ -607,7 +639,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       }
       const t = store.addTask(p, {
         title, body: text, source: root ? "cli" : "web", team, interview: !!body.interview,
-        auto, session, background: !!body.background || !!model, priority: body.priority, backlog: !!body.backlog, blockedBy: blockers(p, "", body.blockedBy),
+        auto, session, background: !!body.background || (!!model && !tabs()), priority: body.priority, backlog: !!body.backlog, blockedBy: blockers(p, "", body.blockedBy),
         place: body.place === "folder" ? "folder" : body.place === "worktree" ? "worktree" : undefined,
         // โหมดวางแผนและแตกการ์ดใช้กับทีมที่ AI จัดเท่านั้น
         mode: auto && ["plan", "goal"].includes(body.mode) ? body.mode : "do",
@@ -682,6 +714,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
         status: "queued", reason: undefined, sessions: {}, followup: undefined, waitUntil: undefined, plan: undefined,
         steps: undefined, checks: undefined, setup: undefined, baseline: undefined, results: undefined,
         hold: false, manual: false, awaiting: undefined, startNow: false,
+        wait: undefined, waited: undefined, waitErrors: undefined,
         ...(task.routed ? { session: undefined, routed: false } : {}),
         ...(task.auto ? { team: teams.autoTeam(task.team.members.find((m) => m.lead)?.model) } : {}),
       });
