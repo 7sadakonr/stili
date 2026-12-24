@@ -632,7 +632,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       const mine = sessions.filter((s) => (p.git === false ? s.cwd === p.path || s.cwd.startsWith(`${p.path}/`) : store.repoRoot(s.cwd) === p.path));
       return { ...p, batching: store.batching(p), keepUp: p.keepUp !== false, autoPick: p.autoPick !== false, sessions: mine.length, busy: mine.some((s) => s.status === "busy") };
     }),
-    settings: { teamSize: store.teamSize(), permissionModel: store.config().permissionModel, run: store.config().run },
+    settings: { teamSize: store.teamSize(), permissionModel: store.config().permissionModel, run: store.config().run, allowAll: store.config().allowAll },
     teams: teams.teams(),
     roles: teams.ROLES,
     tasks: projects.flatMap((p) => keyed(p).map((t) => ({
@@ -802,6 +802,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     if (path === "/api/settings") {
       if ("teamSize" in body) store.saveConfig({ teamSize: store.teamSize(body.teamSize) });
       if ("permissionModel" in body && (MODELS as readonly string[]).includes(String(body.permissionModel))) store.saveConfig({ permissionModel: String(body.permissionModel) });
+      if ("allowAll" in body) store.saveConfig({ allowAll: body.allowAll === true });
       if ("autoPick" in body) store.setAutoPick(String(body.projectId), !!body.autoPick);
       if ("batching" in body) store.setBatching(String(body.projectId), !!body.batching);
       if ("keepUp" in body) store.setKeepUp(String(body.projectId), !!body.keepUp);
