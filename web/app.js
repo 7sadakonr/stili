@@ -71,6 +71,13 @@ const liveSessions = () => S.terminals.sessions.filter((s) => (!project || s.pro
 const sessionColumn = (s) => (s.status === "waiting" || S.terminals.questions.some((q) => q.sessionId === s.sessionId) ? "you" : "doing");
 const columnOf = (t) => t.status === "running" ? (asksOf(t).length ? "you" : "doing")
   : { backlog: "backlog", queued: "todo", escalated: "you", stopped: "you", done: "review", pr: "review", closed: "done" }[t.status];
+/** ต้องเท่ากับระยะเวลา animation glow ใน style.css */
+const BEAT = 2000;
+/** บอร์ดสร้าง element ใหม่ทุก event จึงตั้งจังหวะจากนาฬิกากลาง แสงจะได้ไม่เริ่มใหม่จนกระตุก */
+const glow = (el) => { el.style.setProperty("--beat", `-${Date.now() % BEAT}ms`); return el; };
+const pulse = () => glow(h("i", { className: "pulse", ariaHidden: "true" }));
+/** การ์ดที่กำลังทำจริง ไม่ใช่รอคุณตอบ และ terminal ยังไม่ปิด */
+const isRunning = (t) => columnOf(t) === "doing" && !(t.session && !sessionOf(t));
 const waitingOn = (t) => (t.blockedBy ?? []).map((id) => S.tasks.find((x) => x.id === id)).filter((x) => x && !(x.satisfied ?? x.status === "closed"));
 /** เหตุผลที่ agent สั่งรอ ใช้ได้เฉพาะตอนที่การ์ดยังรอครบทุกรหัสนั้น ผู้ใช้เปลี่ยน "รองาน" แล้ว wait ที่ค้างอยู่ถือว่าเก่า */
 const waitOf = (t) => (t.status === "queued" && t.wait?.for.every((key) => S.tasks.some((x) => x.key === key && t.blockedBy?.includes(x.id))) ? t.wait : null);
@@ -224,8 +231,10 @@ function card(t) {
     : t.status === "pr" ? "เปิด PR แล้ว" : t.status === "done" ? t.reason ?? t.ws?.branch ?? "ตรวจแล้วกดปิดงาน" : null;
   const calm = ["pr", "done", "queued", "backlog"].includes(t.status) && !asks;
   const term = t.session ? sessionOf(t) : null;
-  const el = h("button", { className: `card${t.id === selected ? " sel" : ""}`, onclick: () => open(t.id), draggable: true },
+  const running = isRunning(t);
+  const el = h("button", { className: `card${t.id === selected ? " sel" : ""}${running ? " run" : ""}`, onclick: () => open(t.id), draggable: true },
     h("span", { className: "line" }, h("span", { className: "m" }, t.key), (t.priority ?? 3) === 3 ? null : priorityTag(t)),
+    running ? h("span", { className: "now" }, pulse(), "กำลังทำ") : null,
     h("span", { className: "title" }, t.title),
     ...(t.session && t.orchestrated ? tree(t) : []),
     ...(t.session && !t.orchestrated ? steps.map((s) => subRow({ ...s, activity: term?.agents.find((a) => a.id === s.id)?.activity })) : []),
@@ -243,20 +252,22 @@ function card(t) {
   el.ondragstart = (e) => { dragging = t.id; e.dataTransfer.setData("text/plain", t.id); };
   el.ondragend = () => { dragging = null; schedule(); };
   el.dataset.id = t.id;
-  return el;
+  return running ? glow(el) : el;
 }
 
 /** การ์ดสดของ session ที่กำลังทำ ไม่ได้บันทึกเป็นงาน */
 function liveCard(s) {
   const id = `s:${s.sessionId}`;
-  const el = h("button", { className: `card live${id === selected ? " sel" : ""}`, onclick: () => open(id) },
+  const running = sessionColumn(s) === "doing";
+  const el = h("button", { className: `card live${id === selected ? " sel" : ""}${running ? " run" : ""}`, onclick: () => open(id) },
     h("span", { className: "line" }, h("span", { className: "m" }, "▸ terminal"), h("span", { className: "tag" }, sessionName(s))),
+    running ? h("span", { className: "now" }, pulse(), "กำลังทำ") : null,
     h("span", { className: "title" }, s.prompt ?? "กำลังทำงาน"),
     ...s.agents.map(subRow),
     s.status === "waiting" ? h("span", { className: "m warn" }, `รอคุณ: ${s.waitingFor ?? "ตอบใน terminal"}`) : null,
     !project ? h("span", { className: "m" }, projectName(s.projectId)) : null);
   el.dataset.id = id;
-  return el;
+  return running ? glow(el) : el;
 }
 
 /** ช่องเพิ่มการ์ดเร็วบน Backlog สร้างครั้งเดียว ข้อความที่พิมพ์ค้างจะไม่หายตอนบอร์ดอัปเดต */
@@ -330,9 +341,11 @@ function renderTerms() {
   $("terms").replaceChildren(...(list.length ? [h("span", { className: "m" }, "ลากการ์ดมาวางเพื่อสั่งงาน")] : []), ...list.map((s) => {
     const task = S.tasks.find((t) => t.session === s.sessionId && t.status === "running");
     const linked = s.linked || s.hooked;
-    const status = !linked ? "ยังไม่เชื่อม" : s.status === "waiting" ? "รอคุณตอบ" : task ? `กำลังทำ ${task.key}` : s.working ? "กำลังทำ" : "ว่าง";
-    const el = h("div", { className: `term${linked ? "" : " off"}` },
-      h("button", { type: "button", onclick: () => open(task?.id ?? `s:${s.sessionId}`) }, `${s.working || task ? "●" : "○"} ${s.worker ? "คนงาน " : ""}${sessionName(s)} · ${status}`),
+    const waiting = sessionColumn(s) === "you";
+    const status = !linked ? "ยังไม่เชื่อม" : waiting ? "รอคุณตอบ" : task ? `กำลังทำ ${task.key}` : s.working ? "กำลังทำ" : "ว่าง";
+    const running = linked && !waiting && !!(task || s.working);
+    const el = h("div", { className: `term${linked ? "" : " off"}${running ? " run" : ""}` },
+      h("button", { type: "button", onclick: () => open(task?.id ?? `s:${s.sessionId}`) }, running ? pulse() : null, `${running ? "" : s.working || task ? "● " : "○ "}${s.worker ? "คนงาน " : ""}${sessionName(s)} · ${status}`),
       task || s.working ? stopButton("⏹ หยุด", () => post("/api/term/stop", { sessionId: s.sessionId })) : null);
     el.ondragover = (e) => { if (dragging && linked) { e.preventDefault(); el.classList.add("over"); } };
     el.ondragleave = () => el.classList.remove("over");
@@ -342,7 +355,7 @@ function renderTerms() {
       dragging = null;
       if (id) assignTo(id, s).then(schedule);
     };
-    return el;
+    return running ? glow(el) : el;
   }));
 }
 
@@ -539,7 +552,7 @@ function renderMembers(t) {
     log.dataset.key = `${t.id}:${m.id}`;
     return h("div", { className: "agent" },
       h("div", { className: "bar" }, h("b", {}, m.name),
-        h("span", { className: `m ${STATE_CLASS[state] ?? ""}` }, `${m.model} · ${label}`),
+        h("span", { className: `m ${STATE_CLASS[state] ?? ""}` }, state === "busy" ? pulse() : null, `${m.model} · ${label}`),
         h("span", { className: "sp" }),
         t.status !== "queued" ? h("button", { onclick: () => { $("to").value = m.id; $("msg").focus(); } }, "คุย") : null,
         run && state !== "idle" && state !== "paused" ? h("button", { onclick: () => post("/api/interrupt", { taskId: t.id, member: m.id }) }, "หยุด") : null),
@@ -567,10 +580,10 @@ function sessionRow(s) {
   }
   const name = s.cwd.split("/").filter(Boolean).pop() || s.sessionId.slice(0, 8);
   // hook รู้ก่อนรายการจาก claude agents ที่อ่านทุก 3 วินาที
-  const status = s.status === "waiting" ? "waiting" : s.working ? "busy" : s.status;
+  const status = sessionColumn(s) === "you" ? "waiting" : s.working ? "busy" : s.status;
   row.title.replaceChildren(
     h("b", {}, name),
-    h("span", { className: `m ${STATE_CLASS[status] ?? ""}` }, SESSION_TH[status] ?? "ไม่ทราบสถานะ"),
+    h("span", { className: `m ${STATE_CLASS[status] ?? ""}` }, status === "busy" ? pulse() : null, SESSION_TH[status] ?? "ไม่ทราบสถานะ"),
     h("span", { className: `m ${s.linked || s.working ? "ok" : ""}` }, s.linked ? "เชื่อมแล้ว รับได้ทันที" : s.hooked ? "เชื่อมแล้ว" : "ยังไม่เชื่อม"),
     h("span", { className: "sp" }),
     h("span", { className: "m" }, s.kind === "background" ? "เบื้องหลัง" : "terminal"));
@@ -611,7 +624,9 @@ function projectItem(p) {
   const tasks = S.tasks.filter((t) => !p.id || t.projectId === p.id);
   const asking = tasks.filter((t) => columnOf(t) === "you").length;
   const open = tasks.filter((t) => t.status !== "closed").length;
-  const dot = p.id ? h("i", { className: `dot ${p.busy ? "busy" : p.sessions ? "on" : ""}` }) : null;
+  const busy = p.busy || tasks.some(isRunning);
+  const dot = p.id ? h("i", { className: `dot ${busy ? "busy" : p.sessions ? "on" : ""}` }) : null;
+  if (dot && busy) glow(dot);
   const el = h("button", { type: "button", className: "item", onclick: () => choose(p.id), title: p.path ? `${p.path}\nclaude เปิดอยู่ ${p.sessions} session` : "" },
     dot, h("span", {}, p.name),
     asking ? h("small", { className: "warn", ariaLabel: `รอคุณ ${asking} งาน` }, `! ${asking}`) : null,
@@ -633,7 +648,7 @@ function renderProjects() {
   $("title").textContent = view === "terminals" ? "Terminal" : chosen?.name ?? (S.projects.length ? "ทุกโปรเจกต์" : "stili");
   $("path").textContent = view === "terminals" ? "" : chosen?.path ?? "";
 
-  const key = JSON.stringify([project, S.projects, S.tasks.map((t) => [t.projectId, t.status, columnOf(t)])]);
+  const key = JSON.stringify([project, S.projects, S.tasks.map((t) => [t.projectId, t.status, columnOf(t), isRunning(t)])]);
   if (key === sideKey) return;
   sideKey = key;
   const focused = $("projects").contains(document.activeElement) ? document.activeElement.dataset.id : null;
