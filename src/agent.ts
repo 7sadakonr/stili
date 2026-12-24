@@ -141,6 +141,8 @@ export class ClaudeAgent implements AgentLike {
   }
 
   private finish(m: any) {
+    // กดหยุดตอนที่ตอบจบพอดี ผลสำเร็จแล้วต้องใช้ ไม่ใช่ทิ้งแล้วค้างรอ
+    if (this.interrupted && m.subtype === "success" && !m.is_error && String(m.result ?? "").trim()) this.interrupted = false;
     if (this.interrupted) { // ผู้ใช้สั่งหยุดรอบนี้ รอข้อความถัดไปแทนการส่งผลให้ loop
       this.interrupted = false;
       this.paused = !!this.waiter;

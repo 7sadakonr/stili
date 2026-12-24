@@ -11,6 +11,7 @@ const out = (o) => console.log(JSON.stringify(o));
 for await (const line of console) {
   const m = JSON.parse(line);
   if (m.type === "user") {
+    if (m.message.content === "race") { globalThis.race = true; out({ type: "assistant", message: { content: [{ type: "text", text: "คิดอยู่" }] } }); continue; }
     if (m.message.content === "hang") { out({ type: "assistant", message: { content: [{ type: "text", text: "คิดอยู่" }] } }); continue; }
     if (m.message.content === "limit") {
       out({ type: "rate_limit_event", rate_limit_info: { status: "rejected", resetsAt: 2000000000 } });
@@ -20,7 +21,8 @@ for await (const line of console) {
     out({ type: "control_request", request_id: "r1", request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: "ls" } } });
   }
   if (m.type === "control_response") out({ type: "result", subtype: "success", session_id: "sess-1", result: "got " + m.response.response.behavior + " " + process.argv.slice(2).includes("--resume") + " " + process.env.STILI_AGENT });
-  if (m.request?.subtype === "interrupt") out({ type: "result", subtype: "error_during_execution", is_error: true });
+  if (m.request?.subtype === "interrupt" && globalThis.race) out({ type: "result", subtype: "success", result: "ตอบจบแล้ว" });
+  else if (m.request?.subtype === "interrupt") out({ type: "result", subtype: "error_during_execution", is_error: true });
 }
 `;
 
@@ -61,6 +63,16 @@ test("interrupt keeps the ask open until the next user message finishes", async 
   expect(a.paused).toBe(true);
   a.say("ทำต่อ");
   expect(await p).toContain("got allow");
+  a.kill();
+});
+
+test("an answer that finished while stop was pressed is used, not dropped", async () => {
+  const events: AgentEvent[] = [];
+  const a = agent(events);
+  const p = a.ask("race");
+  while (!events.some((e) => e.kind === "text")) await Bun.sleep(10);
+  a.interrupt();
+  expect(await p).toBe("ตอบจบแล้ว");
   a.kill();
 });
 

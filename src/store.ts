@@ -10,12 +10,17 @@ export type Source = "web" | "cli";
 export type Place = "worktree" | "folder";
 export interface Summary { doing: string; result: string; failed: string }
 export interface Workspace { dir: string; branch?: string; base?: string; from?: string }
+export interface FileRef { name: string; path: string }
+/** do ทำเลย, plan วางแผนแล้วรอคุณ, goal แตกเป็นหลายการ์ด */
+export type Mode = "do" | "plan" | "goal";
 /** งานย่อยที่ Advisor แตกให้ worker หนึ่งตัว (id ตรงกับ id สมาชิกในทีม) */
 export interface Step {
   id: string; title: string; accept: string; instructions: string; after: string[];
   status: "todo" | "doing" | "done" | "failed"; attempts: number;
   /** ทำใน worktree ของตัวเองแล้ว merge กลับ */
   isolated: boolean; ws?: Workspace; report?: string;
+  /** ลูกทีมคนที่เท่าไรที่ทำอยู่ */
+  slot?: number;
 }
 export interface Task {
   id: string; projectId: string; title: string; body: string; source: Source;
@@ -47,13 +52,29 @@ export interface Task {
   baseline?: string[];
   /** ผลตรวจที่ server รันเอง ใส่ในเนื้อ PR */
   results?: string[];
+  mode?: Mode;
+  attachments?: FileRef[];
+  skills?: FileRef[];
+  /** ใครเปิดการ์ดนี้ ถ้าไม่ใช่คนกดจากหน้าเว็บ */
+  openedBy?: { kind: "goal" | "found" | "terminal"; task?: string };
+  /** คนลากกลับมาเก็บ AI ไม่หยิบเอง */
+  hold?: boolean;
+  /** คนสั่งให้เริ่มทันที ไม่รอจำนวนงานสูงสุด */
+  startNow?: boolean;
+  /** คนย้ายการ์ดเอง ระบบไม่ย้ายต่อ */
+  manual?: boolean;
+  /** รออะไรอยู่ใน "รอคุณ" */
+  awaiting?: "plan";
+  backlogAt?: number;
 }
-export interface Project { id: string; name: string; path: string; git?: boolean }
+export interface Project { id: string; name: string; path: string; git?: boolean; autoPick?: boolean }
 export interface Config {
   maxTasks: number; compact: number; summarizerModel: string;
   claudeConfigDir?: string;
   advisorModel: string;
   reviewerModel: string;
+  /** ลูกทีมที่ทำพร้อมกันได้ต่อหนึ่งงาน */
+  teamSize: number;
   /** เปิด claude ใน terminal แล้วเปิด server และเพิ่มโปรเจกต์ให้เอง */
   autoStart: boolean;
   /** config dir ของ claude ที่เคยใช้ ("" คือค่า default) ใช้หา session ใน terminal */
@@ -73,7 +94,7 @@ export function writeJson(file: string, value: unknown) {
   renameSync(tmp, file);
 }
 
-const DEFAULTS: Config = { maxTasks: 4, compact: 400_000, summarizerModel: "haiku", advisorModel: "opus", reviewerModel: "sonnet", configDirs: [""], autoStart: true };
+const DEFAULTS: Config = { maxTasks: 4, compact: 400_000, summarizerModel: "haiku", advisorModel: "opus", reviewerModel: "sonnet", teamSize: 3, configDirs: [""], autoStart: true };
 export function config(): Config {
   return { ...DEFAULTS, ...readJson<Partial<Config>>(join(home(), "config.json"), {}) };
 }
@@ -97,6 +118,10 @@ export function rememberConfigDir(dir: string) {
 export const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 
 export const projects = () => readJson<Project[]>(join(home(), "projects.json"), []);
+export function setAutoPick(pid: string, autoPick: boolean) {
+  writeJson(join(home(), "projects.json"), projects().map((p) => (p.id === pid ? { ...p, autoPick } : p)));
+}
+export const teamSize = (v: unknown = config().teamSize) => Math.min(8, Math.max(1, Math.floor(Number(v)) || 3));
 export const project = (pid: string) => projects().find((p) => p.id === pid);
 
 const gitOut = (dir: string, ...args: string[]) => {
@@ -163,6 +188,7 @@ export const findTask = (tid: string) => allTasks().find((t) => t.id === tid);
 export interface NewTask {
   title: string; body?: string; source: Source; team: Team; place?: Place; interview?: boolean;
   auto?: boolean; priority?: number; blockedBy?: string[]; backlog?: boolean; session?: string;
+  mode?: Mode; attachments?: FileRef[]; skills?: FileRef[]; openedBy?: Task["openedBy"];
 }
 export function addTask(p: Project, input: NewTask): Task {
   const title = input.title?.trim();
@@ -175,6 +201,8 @@ export function addTask(p: Project, input: NewTask): Task {
     status: input.backlog ? "backlog" : "queued", round: 0, createdAt: Date.now(), sessions: {}, interview: !!input.interview,
     auto: !!input.auto, session: input.session, priority: priority(input.priority), order: Date.now(), blockedBy: input.blockedBy ?? [],
     num: Math.max(0, ...list.map((x) => x.num!)) + 1,
+    mode: input.mode ?? "do", attachments: input.attachments, skills: input.skills, openedBy: input.openedBy,
+    backlogAt: input.backlog ? Date.now() : undefined,
   };
   writeJson(tasksFile(p), [...list, t]);
   return t;

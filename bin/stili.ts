@@ -116,6 +116,26 @@ async function main([cmd, ...args]: string[]) {
     const t = store.addTask(store.addProject(process.cwd()), { title, body: rest.join("\n").trim(), source: "cli", team: picked, auto });
     console.log(`เข้าคิวแล้ว ${t.id}: ${t.title} (${picked.name}, ${t.place === "folder" ? "โฟลเดอร์จริง" : "worktree แยก"})`);
     if (!(await alive())) console.log("server ยังไม่เปิด ใช้ /stili:web เพื่อให้เริ่มทำงาน");
+  } else if (cmd === "add") {
+    // stdin: บรรทัดแรกชื่อการ์ด ที่เหลือรายละเอียด ลง Backlog ของโปรเจกต์ที่โฟลเดอร์นี้อยู่
+    const [title = "", ...rest] = (await Bun.stdin.text()).trim().split("\n");
+    const body = rest.join("\n").trim();
+    const info = await alive();
+    if (info) {
+      // ให้ server เป็นคนเขียน ไม่ให้สองโปรแกรมเขียนไฟล์งานชนกัน
+      const res = await fetch(`http://127.0.0.1:${info.port}/api/tasks`, {
+        method: "POST", headers: { authorization: `Bearer ${info.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ path: process.cwd(), title, body, backlog: true }),
+      });
+      const t = (await res.json()) as { key?: string; error?: string };
+      if (!res.ok) throw new Error(t.error);
+      console.log(`เพิ่มลง Backlog แล้ว ${t.key}: ${title}`);
+    } else {
+      const { autoTeam } = await import("../src/teams");
+      const p = store.addProject(process.cwd());
+      const t = store.addTask(p, { title, body, source: "cli", team: autoTeam(), auto: true, backlog: true, openedBy: { kind: "terminal" } });
+      console.log(`เพิ่มลง Backlog แล้ว ${store.taskKey(p, t)}: ${t.title} (server ยังไม่เปิด ใช้ /stili:web)`);
+    }
   } else if (cmd === "status") {
     const { teams } = await import("../src/teams");
     console.log((await alive()) ? "server: เปิดอยู่" : "server: ปิดอยู่");
@@ -132,7 +152,7 @@ async function main([cmd, ...args]: string[]) {
     unlinkSync(serverFile());
     console.log("ปิด server แล้ว");
   } else {
-    console.log("ใช้: stili open|serve|run|status|stop");
+    console.log("ใช้: stili open|serve|run|add|status|stop");
   }
 }
 

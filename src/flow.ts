@@ -4,12 +4,12 @@ import * as git from "./git";
 import { blockedCommand } from "./guard";
 import { RateLimited } from "./agent";
 import { advisorSystem, reviewStep, stepBrief } from "./prompts";
+import * as store from "./store";
 import { CONTINUE, Run, type Work } from "./runner";
 import type { Step } from "./store";
-import { worker, type Member } from "./teams";
-import { parseReview, parseVerdict, type Verdict } from "./verdict";
+import { autoTeam, worker, type Member } from "./teams";
+import { ordered, parseReview, parseVerdict, type Card, type Found, type Verdict } from "./verdict";
 
-const PARALLEL = 3;
 const MAX_TURNS = 10;
 const NOTHING = "ไม่มีอะไรต้อง merge อ่านคำตอบแล้วกดปิดงาน";
 type Assign = Extract<Verdict, { action: "assign" }>;
@@ -38,7 +38,7 @@ export class Flow extends Run {
     return this.task.steps?.find((s) => s.id === id)?.ws?.dir ?? this.ws!.dir;
   }
   protected override systemOf(m: Member): string {
-    return m.lead ? advisorSystem(m, this.task.place) : super.systemOf(m);
+    return m.lead ? advisorSystem(m, this.task.place, this.task.mode, store.teamSize()) : super.systemOf(m);
   }
 
   override say(id: string, text: string) {
@@ -76,23 +76,54 @@ export class Flow extends Run {
         if (v?.action === "escalate") return this.finish("escalated", { reason: v.reason });
         if (v?.action === "needs_info")
           return this.finish("escalated", { reason: `ต้องการข้อมูลเพิ่ม (ตอบในช่องข้อความ)\n${v.questions.map((q) => `- ${q}`).join("\n")}` });
-        if (v?.action === "done") {
+        const goal = this.task.mode === "goal";
+        if (v?.action === "cards" && goal) return this.openCards(v.cards);
+        if (v?.action === "done" && !goal) {
           prompt = await this.close(v);
           if (prompt === null) return;
           continue;
         }
-        if (v?.action !== "assign") {
-          if (++bad > 2) return this.finish("escalated", { reason: "Advisor ตอบผิดรูปแบบ" });
-          prompt = "อ่านคำสั่งไม่ได้ จบคำตอบด้วยบล็อก ```json แบบ assign, needs_info, done หรือ escalate (assign ต้องมีไม่เกิน 8 งาน และห้ามรอกันเป็นวง)";
+        if (v?.action !== "assign" || goal) {
+          if (++bad > 2) return this.finish("escalated", { reason: "Orchestrator ตอบผิดรูปแบบ" });
+          prompt = goal ? "จบคำตอบด้วยบล็อก ```json แบบ cards (ไม่เกิน 12 ใบ ห้ามรอกันเป็นวง), needs_info หรือ escalate"
+            : "อ่านคำสั่งไม่ได้ จบคำตอบด้วยบล็อก ```json แบบ assign, needs_info, done หรือ escalate (assign ต้องมีไม่เกิน 8 งาน และห้ามรอกันเป็นวง)";
           continue;
         }
         await this.assign(v);
+        if (this.task.mode === "plan")
+          return this.finish("escalated", { awaiting: "plan", reason: "แผนพร้อมแล้ว กด \"ทำตามแผน\" เพื่อเริ่ม หรือส่งข้อความให้แก้แผน" });
       }
       const failed = await this.execute();
       if (failed) return this.finish("escalated", { reason: failed });
       prompt = `งานย่อยเสร็จและรวมแล้ว:\n${this.steps.map((s) => `## ${s.title}\n${s.report ?? ""}`).join("\n")}\n\nตรวจภาพรวม แล้วตอบ done หรือ assign งานเพิ่ม`;
     }
-    this.finish("escalated", { reason: `เกิน ${MAX_TURNS} รอบของ Advisor โดยยังไม่จบ` });
+    this.finish("escalated", { reason: `เกิน ${MAX_TURNS} รอบของ Orchestrator โดยยังไม่จบ` });
+  }
+
+  /** เป้าหมายใหญ่: เปิดการ์ดตามลำดับ แล้วปิดการ์ดเป้าหมาย */
+  private openCards(cards: Card[]) {
+    const ids = new Map<string, string>();
+    for (const c of ordered(cards)!) ids.set(c.id, this.openCard(c, "goal", c.after.map((a) => ids.get(a)!)).id);
+    this.note(`เปิดการ์ด ${cards.length} ใบ: ${cards.map((c) => c.title).join(", ")}`);
+    this.finish("closed", { reason: `แตกเป็น ${cards.length} การ์ดแล้ว` });
+  }
+
+  private openCard(c: Found, kind: "goal" | "found", blockedBy: string[] = []) {
+    const origin = kind === "goal" ? `จากเป้าหมาย: ${this.task.title}` : `เจอระหว่างทำ: ${this.task.title}`;
+    return store.addTask(this.project, {
+      title: c.title, body: `${c.body}\n\n(${origin})`, priority: c.priority, blockedBy, source: "web",
+      team: autoTeam(), auto: true, openedBy: { kind, task: this.task.id },
+      attachments: kind === "goal" ? this.task.attachments : undefined, skills: kind === "goal" ? this.task.skills : undefined,
+    });
+  }
+
+  /** งานที่เปิดจากการเจอระหว่างทำเปิดต่อไม่ได้อีก ไม่ให้งอกไม่จบ */
+  private openFound(found: Found[] = []) {
+    if (this.task.openedBy?.kind === "found") return;
+    const known = new Set(store.tasks(this.project).filter((t) => t.status !== "closed").map((t) => t.title));
+    const fresh = found.filter((c) => !known.has(c.title) && !!known.add(c.title));
+    for (const c of fresh) this.openCard(c, "found");
+    if (fresh.length) this.note(`เปิดการ์ดเพิ่มจากที่เจอ: ${fresh.map((c) => c.title).join(", ")}`);
   }
 
   /** สร้าง worker หนึ่งตัวต่องานย่อย */
@@ -139,14 +170,21 @@ export class Flow extends Run {
   /** ทำงานย่อยที่พร้อมไปพร้อมกัน คืนเหตุผลถ้าต้องให้คนดู */
   private async execute(): Promise<string | null> {
     const running = new Map<string, Promise<void>>();
-    const limit = this.task.place === "folder" ? 1 : PARALLEL;
     let error: unknown;
     for (;;) {
       const failed = this.steps.find((s) => s.status === "failed");
       const ready = this.steps.filter((s) => s.status === "todo" && !running.has(s.id) && s.after.every((a) => this.step(a).status === "done"));
       if (!error && !failed && !this.stopped)
-        for (const s of ready.slice(0, limit - running.size))
+        for (const s of ready) {
+          // อ่านทุกครั้ง ปรับจำนวนลูกทีมระหว่างทำมีผลกับงานย่อยถัดไป
+          const limit = this.task.place === "folder" ? 1 : store.teamSize();
+          if (running.size >= limit) break;
+          const used = new Set([...running.keys()].map((id) => this.step(id).slot));
+          let slot = 1;
+          while (used.has(slot)) slot++;
+          this.setStep(s.id, { slot });
           running.set(s.id, this.runStep(s.id).catch((e) => { error ??= e; }).finally(() => running.delete(s.id)));
+        }
       if (!running.size) break;
       await Promise.race(running.values());
     }
@@ -189,7 +227,7 @@ export class Flow extends Run {
       if (attempts >= this.task.team.maxRounds) return this.setStep(id, { status: "failed", report: failure });
       const advice = attempts < 2 ? "" : await this.lock("advisor", () => this.turn(this.lead.id,
         `งานย่อย "${step.title}" ไม่ผ่าน ${attempts} ครั้ง\nผลล่าสุด:\n${failure}\n\nแนะนำคนทำว่าควรแก้อย่างไร ตอบเป็นข้อความธรรมดา ไม่ต้องมี json`));
-      prompt = `${this.task.sessions[id] ? "" : `${stepBrief(this.task, step)}\n\n`}${failure}\n\nแก้ให้ผ่าน${advice ? `\n\nคำแนะนำจาก Advisor:\n${advice}` : ""}`;
+      prompt = `${this.task.sessions[id] ? "" : `${stepBrief(this.task, step)}\n\n`}${failure}\n\nแก้ให้ผ่าน${advice ? `\n\nคำแนะนำจาก Orchestrator:\n${advice}` : ""}`;
     }
   }
 
@@ -243,6 +281,7 @@ export class Flow extends Run {
     if (!this.steps.length) {
       this.note(v.summary);
       this.finish(this.task.prUrl ? "pr" : "done", this.task.prUrl ? {} : { reason: NOTHING });
+      this.openFound(v.found);
       return null;
     }
     if (this.steps.some((s) => s.status !== "done")) return "ยังมีงานย่อยไม่เสร็จ assign ใหม่หรือ escalate";
@@ -259,6 +298,7 @@ export class Flow extends Run {
       }
     }
     await this.ship(v);
+    this.openFound(v.found);
     return null;
   }
 

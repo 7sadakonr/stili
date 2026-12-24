@@ -1,19 +1,23 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import * as context from "./context";
 import { Flow } from "./flow";
 import * as git from "./git";
-import { CONTINUE, Run, type Deps } from "./runner";
+import { extras } from "./prompts";
+import { CONTINUE, Run, SHUTDOWN, type Deps } from "./runner";
 import { Terminals } from "./sessions";
 import * as store from "./store";
 import { summarize } from "./summarizer";
 import * as teams from "./teams";
+import { MODELS } from "./verdict";
 
 const WEB = join(import.meta.dir, "..", "web");
 const FILES: Record<string, string> = { "/": "index.html", "/app.js": "app.js", "/style.css": "style.css" };
 
-interface Live { run: Run; fresh: any[]; history: any[]; summarizing: boolean }
+interface Live { run: Run; fresh: any[]; history: any[]; summarizing: boolean; finished: Promise<void> }
+const STOP_TERMINAL = "หยุดงานที่ส่งให้ก่อน ผู้ใช้ย้ายการ์ดออกจาก กำลังทำ แล้ว ไม่ต้องทำต่อ";
 
-export function createServer(opts: { port: number; token: string; deps?: Partial<Deps>; list?: ConstructorParameters<typeof Terminals>[0]["list"]; wakeHoldMs?: number }) {
+export function createServer(opts: { port: number; token: string; deps?: Partial<Deps>; list?: ConstructorParameters<typeof Terminals>[0]["list"]; wakeHoldMs?: number; pickDelayMs?: number }) {
   const live = new Map<string, Live>();
   const clients = new Set<ReadableStreamDefaultController>();
 
@@ -67,9 +71,9 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     for (const t of tasks) {
       if (cliTasks(t.session!, "running").length) continue;
       const p = store.project(t.projectId)!;
-      const text = t.followup?.text ?? `งาน ${store.taskKey(p, t)}: ${t.title}\n\n${t.body}\n\nทำงานนี้ให้เสร็จ แล้วสรุปสั้น ๆ ว่าทำอะไรและตรวจอย่างไร`;
+      const text = t.followup?.text ?? `งาน ${store.taskKey(p, t)}: ${t.title}\n\n${t.body}${extras(t)}\n\nทำงานนี้ให้เสร็จ แล้วสรุปสั้น ๆ ว่าทำอะไรและตรวจอย่างไร`;
       if (terminals.push(t.session!, text)) {
-        store.updateTask(t.id, { status: "running", reason: undefined, followup: undefined });
+        store.updateTask(t.id, { status: "running", reason: undefined, followup: undefined, startNow: false, manual: false });
         changed();
       }
     }
@@ -86,14 +90,15 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       },
     });
     live.set(task.id, l);
-    l.run.start().finally(async () => {
+    Object.assign(task, store.updateTask(task.id, { startNow: false, manual: false, awaiting: undefined }));
+    l.finished = l.run.start().finally(() => {
       if (l.run.task.status === "escalated") notify(`ต้องให้คนดู: ${task.title}`);
       else if (["done", "pr"].includes(l.run.task.status)) notify(`เสร็จแล้ว: ${task.title}`);
       // เอาออกก่อนสรุป ข้อความที่ส่งตอนนี้ต้องเปิดรอบใหม่ ไม่ใช่ไปถึง agent ที่ปิดแล้ว
       live.delete(task.id);
       changed();
-      await refreshSummary(l);
     });
+    l.finished.then(() => refreshSummary(l));
     changed();
   }
 
@@ -101,15 +106,33 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
   const queueOrder = (a: store.Task, b: store.Task) =>
     store.priority(a.priority) - store.priority(b.priority) || (a.order ?? a.createdAt) - (b.order ?? b.createdAt);
 
+  /** โปรเจกต์ที่ว่างให้ AI หยิบการ์ดบนสุดของ Backlog ทีละใบ */
+  function pick() {
+    const delay = opts.pickDelayMs ?? 60_000;
+    for (const p of store.projects()) {
+      if (p.autoPick === false) continue;
+      const list = store.tasks(p);
+      if (list.some((t) => t.status === "queued" || t.status === "running")) continue;
+      const closed = new Set(list.filter((t) => t.status === "closed").map((t) => t.id));
+      const next = list
+        .filter((t) => t.status === "backlog" && !t.hold && !t.session && (t.blockedBy ?? []).every((b) => closed.has(b))
+          && Date.now() - (t.backlogAt ?? t.createdAt) >= delay)
+        .sort(queueOrder)[0];
+      if (!next) continue;
+      store.updateTask(next.id, { status: "queued", ...resumption(next) });
+      changed();
+    }
+  }
+
   function tick() {
+    pick();
     const max = store.config().maxTasks;
     const all = store.allTasks();
     const finished = new Set(all.filter((t) => t.status === "closed").map((t) => t.id));
     const ready = all.filter((t) => t.status === "queued" && !(t.waitUntil! > Date.now()) && (t.blockedBy ?? []).every((b) => finished.has(b)));
     deliver(ready.filter((t) => t.session).sort(queueOrder));
     for (const task of ready.filter((t) => !t.session).sort(queueOrder)) {
-      if (live.size >= max) return;
-      if (live.has(task.id)) continue;
+      if (live.has(task.id) || (live.size >= max && !task.startNow)) continue;
       // โฟลเดอร์จริงแก้ได้ทีละงาน
       if (task.place === "folder" && [...live.values()].some((l) => l.run.task.projectId === task.projectId && l.run.task.place === "folder")) continue;
       const project = store.project(task.projectId);
@@ -129,7 +152,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
   async function sweep() {
     if (sweeping) return;
     sweeping = true;
-    for (const t of store.allTasks().filter((t) => (t.status === "pr" || t.status === "done") && t.place === "worktree")) {
+    for (const t of store.allTasks().filter((t) => (t.status === "pr" || t.status === "done") && t.place === "worktree" && !t.manual)) {
       const project = store.project(t.projectId);
       if (!project || live.has(t.id)) continue;
       const state = await (opts.deps?.merged ?? git.merged)(project, t).catch(() => "open" as const);
@@ -155,8 +178,9 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     return {
     projects: projects.map((p) => {
       const mine = sessions.filter((s) => (p.git === false ? s.cwd === p.path || s.cwd.startsWith(`${p.path}/`) : store.repoRoot(s.cwd) === p.path));
-      return { ...p, sessions: mine.length, busy: mine.some((s) => s.status === "busy") };
+      return { ...p, autoPick: p.autoPick !== false, sessions: mine.length, busy: mine.some((s) => s.status === "busy") };
     }),
+    settings: { teamSize: store.teamSize() },
     teams: teams.teams(),
     roles: teams.ROLES,
     tasks: projects.flatMap((p) => store.tasks(p).map((t) => ({ ...t, key: store.taskKey(p, t) }))).sort(queueOrder),
@@ -189,6 +213,70 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     return wanted;
   }
 
+  /** งานที่เคยเริ่มแล้วทำต่อจากเดิม ไม่เริ่มใหม่ */
+  function resumption(t: store.Task): Partial<store.Task> {
+    if (t.session || t.followup || !(Object.keys(t.sessions).length || t.steps?.length)) return {};
+    return { followup: { member: t.team.members.find((m) => m.lead)!.id, text: CONTINUE, resume: true } };
+  }
+
+  /** หยุดงานที่กำลังทำ แล้วรอจนจบจริงก่อนเปลี่ยนสถานะ */
+  async function halt(task: store.Task) {
+    const l = live.get(task.id);
+    if (l) {
+      l.run.stop();
+      await l.finished;
+    } else if (task.session && task.status === "running") terminals.say(task.session, STOP_TERMINAL);
+  }
+
+  const column = (s: store.Status) => (s === "escalated" ? "stopped" : s === "pr" ? "done" : s);
+
+  async function move(task: store.Task, to: store.Status, before: unknown): Promise<Response> {
+    const p = store.project(task.projectId)!;
+    // claude ใน terminal กำลังทำอยู่แล้ว ลากกลับเข้าคิวไม่ต้องหยุดแล้วส่งซ้ำ
+    const same = column(task.status) === to || (!!task.session && task.status === "running" && to === "queued");
+    if (to === "running" && !same) {
+      const closed = new Set(store.tasks(p).filter((t) => t.status === "closed").map((t) => t.id));
+      const waiting = (task.blockedBy ?? []).filter((b) => !closed.has(b)).map((b) => store.tasks(p).find((t) => t.id === b)).filter(Boolean);
+      if (waiting.length) return json({ error: `ต้องรอ ${waiting.map((t) => store.taskKey(p, t!)).join(", ")} เสร็จก่อน` }, 409);
+    }
+    const starting = !same && (to === "queued" || to === "running");
+    if (starting && task.status !== "running") {
+      if (task.awaiting === "plan") {
+        store.updateTask(task.id, { mode: "do", awaiting: undefined });
+        task = store.findTask(task.id)!;
+      } else if (["done", "pr", "closed", "escalated"].includes(task.status)) {
+        // ทำต่อจากงานที่จบหรือถามค้างไว้ ต้องมีคำสั่งจากคน
+        const merged = task.status === "closed" && task.place === "worktree"
+          && (await (opts.deps?.merged ?? git.merged)(p, task).catch(() => "open" as const)) === "merged";
+        return json({ needsText: true, merged });
+      }
+    }
+    if (!same) {
+      if (to !== "running") await halt(task);
+      task = store.findTask(task.id)!;
+      if (to === "done" && task.place === "worktree" && task.ws?.branch && existsSync(task.ws.dir)) await git.commit(task.ws, task.title, task.title);
+    }
+    const list = store.tasks(p).filter((t) => column(t.status) === (to === "running" ? "queued" : to) && t.id !== task.id).sort(queueOrder);
+    const at = list.findIndex((t) => t.id === before);
+    list.splice(at < 0 ? list.length : at, 0, task);
+    if (!same) {
+      const patch: Partial<store.Task> = { status: to === "running" ? "queued" : to === "done" && task.prUrl ? "pr" : to, reason: undefined, waitUntil: undefined, hold: false, startNow: false, awaiting: undefined };
+      // ลากแผนที่ทำไว้แล้วมาเริ่ม ถือว่าอนุมัติแผน
+      if (starting) Object.assign(patch, resumption(task), { startNow: to === "running", manual: false }, task.mode === "plan" && task.steps?.length ? { mode: "do" } : {});
+      else patch.manual = true;
+      if (to === "backlog") Object.assign(patch, { hold: true, backlogAt: Date.now() });
+      if (to === "stopped") patch.reason = "ผู้ใช้ย้ายมารอ";
+      if (to === "done") patch.reason = "ย้ายมารีวิวเอง";
+      if (to === "closed") patch.followup = undefined;
+      store.updateTask(task.id, patch);
+    } else if (to === "queued" && task.status === "running") return ok();
+    // ลากไปวางก่อนงานที่สำคัญกว่าหรือน้อยกว่า ให้ใช้ความสำคัญเดียวกับงานนั้น
+    if (at >= 0 && (to === "backlog" || to === "queued")) store.updateTask(task.id, { priority: store.priority(list[at + 1]!.priority) });
+    list.forEach((t, i) => store.updateTask(t.id, { order: i }));
+    tick();
+    return ok();
+  }
+
   const json = (v: unknown, status = 200) => Response.json(v as any, { status });
   const ok = () => { changed(); return json({ ok: true }); };
 
@@ -215,23 +303,43 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     if (path === "/api/teams") { const t = teams.saveTeam(body); changed(); return json(t); }
     if (path === "/api/teams/delete") { teams.deleteTeam(String(body.id)); return ok(); }
     if (path === "/api/tasks") {
-      const p = store.project(body.projectId);
+      // skill /stili:add ใน terminal ส่ง path ของโฟลเดอร์มาแทน id
+      const root = typeof body.path === "string" ? store.repoRoot(body.path) ?? body.path : null;
+      const p = root ? store.addProject(root) : store.project(body.projectId);
       const session = body.sessionId ? String(body.sessionId) : undefined;
       const auto = !body.teamId && !session;
-      const team = session ? teams.cliTeam() : auto ? teams.autoTeam() : teams.team(String(body.teamId));
+      const model = MODELS.includes(body.model) ? body.model as string : undefined;
+      const team = session ? teams.cliTeam() : auto ? teams.autoTeam(model) : teams.team(String(body.teamId));
       if (!p || !team) return json({ error: "ไม่พบโปรเจกต์หรือทีม" }, 404);
       if (session) {
         const s = terminals.view().find((x) => x.sessionId === session);
         if (!s || (store.repoRoot(s.cwd) ?? s.cwd) !== p.path) return json({ error: "ไม่พบ claude ตัวนั้นในโปรเจกต์นี้" }, 404);
       }
+      let title = String(body.title ?? "");
+      let text = String(body.body ?? "");
+      if (body.followsId) {
+        const prior = store.tasks(p).find((t) => t.id === body.followsId);
+        if (!prior) return json({ error: "ไม่พบงานเดิม" }, 404);
+        text = `${text}\n\n(ต่อจาก ${store.taskKey(p, prior)}: ${prior.title}${prior.summary?.result ? `\nผลเดิม: ${prior.summary.result.slice(0, 1000)}` : ""})`.trim();
+      }
       const t = store.addTask(p, {
-        title: String(body.title ?? ""), body: String(body.body ?? ""), source: "web", team, interview: !!body.interview,
+        title, body: text, source: root ? "cli" : "web", team, interview: !!body.interview,
         auto, session, priority: body.priority, backlog: !!body.backlog, blockedBy: blockers(p, "", body.blockedBy),
         place: session || body.place === "folder" ? "folder" : body.place === "worktree" ? "worktree" : undefined,
+        // โหมดวางแผนและแตกการ์ดใช้กับทีมที่ AI จัดเท่านั้น
+        mode: auto && ["plan", "goal"].includes(body.mode) ? body.mode : "do",
+        attachments: context.uploaded(p, body.attachments), skills: context.mentioned(p, `${title}\n${text}`),
+        openedBy: root ? { kind: "terminal" } : undefined,
       });
       tick();
       changed();
-      return json(t);
+      return json({ ...t, key: store.taskKey(p, t) });
+    }
+    if (path === "/api/settings") {
+      if ("teamSize" in body) store.saveConfig({ teamSize: store.teamSize(body.teamSize) });
+      if ("autoPick" in body) store.setAutoPick(String(body.projectId), !!body.autoPick);
+      tick();
+      return ok();
     }
     if (path === "/api/answer") {
       for (const l of live.values()) if (l.run.answer(String(body.id), body)) return json({ ok: true });
@@ -245,6 +353,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       const p = store.project(task.projectId)!;
       const patch: Partial<store.Task> = {};
       if ("priority" in body) patch.priority = store.priority(body.priority);
+      if ("hold" in body) Object.assign(patch, { hold: !!body.hold, backlogAt: Date.now() });
       if ("blockedBy" in body) patch.blockedBy = blockers(p, task.id, body.blockedBy);
       Object.assign(run?.task ?? {}, store.updateTask(task.id, patch));
       tick();
@@ -252,23 +361,15 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     }
     if (path === "/api/tasks/move") {
       const to = String(body.to) as store.Status;
-      const waiting = ["backlog", "queued"];
-      const allowed = (waiting.includes(to) && waiting.includes(task.status))
-        || (to === "closed" && ["done", "pr", "escalated", "stopped", "closed"].includes(task.status));
-      if (run || !allowed) return json({ error: "ย้ายงานนี้ไปคอลัมน์นั้นไม่ได้" }, 409);
-      const column = store.tasks(store.project(task.projectId)!).filter((t) => t.status === to && t.id !== task.id).sort(queueOrder);
-      const at = column.findIndex((t) => t.id === body.before);
-      column.splice(at < 0 ? column.length : at, 0, task);
-      store.updateTask(task.id, { status: to, reason: undefined, waitUntil: undefined });
-      // ลากไปวางก่อนงานที่สำคัญกว่าหรือน้อยกว่า ให้ใช้ความสำคัญเดียวกับงานนั้น
-      if (at >= 0) store.updateTask(task.id, { priority: store.priority(column[at + 1]!.priority) });
-      column.forEach((t, i) => store.updateTask(t.id, { order: i }));
-      tick();
-      return ok();
+      if (!["backlog", "queued", "running", "stopped", "done", "closed"].includes(to)) return json({ error: "ไม่มีคอลัมน์นั้น" }, 400);
+      return move(task, to, body.before);
     }
     if (path === "/api/stop") {
       if (run) run.stop();
-      else if (task.status === "queued" || (task.session && task.status === "running")) store.updateTask(task.id, { status: "stopped", reason: "ผู้ใช้สั่งหยุด", waitUntil: undefined, followup: undefined });
+      else if (task.status === "queued" || (task.session && task.status === "running")) {
+        await halt(task);
+        store.updateTask(task.id, { status: "stopped", reason: "ผู้ใช้สั่งหยุด", waitUntil: undefined, followup: undefined, startNow: false });
+      }
       return ok();
     }
     if (path === "/api/requeue") {
@@ -276,40 +377,33 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       store.updateTask(task.id, {
         status: "queued", reason: undefined, sessions: {}, followup: undefined, waitUntil: undefined, plan: undefined,
         steps: undefined, checks: undefined, setup: undefined, baseline: undefined, results: undefined,
-        ...(task.auto ? { team: teams.autoTeam() } : {}),
+        hold: false, manual: false, awaiting: undefined, startNow: false,
+        ...(task.auto ? { team: teams.autoTeam(task.team.members.find((m) => m.lead)?.model) } : {}),
       });
       tick();
       return ok();
     }
-    if (path === "/api/say" && task.session) {
-      const text = String(body.text ?? "").trim();
-      if (!text) return json({ error: "ข้อความว่าง" }, 400);
-      if (task.status === "running") terminals.say(task.session, text.slice(0, 4000));
-      else if (task.status === "queued" || task.status === "backlog") return json({ error: "งานยังไม่เริ่ม" }, 409);
-      else if (task.status === "closed") return json({ error: "งานปิดแล้ว สร้างงานใหม่" }, 409);
-      else {
-        store.updateTask(task.id, { status: "queued", followup: { member: "cli", text: text.slice(0, 4000) } });
-        tick();
-      }
-      return ok();
-    }
     if (path === "/api/say" || path === "/api/interrupt") {
-      const member = task.team.members.find((m) => m.id === body.member);
-      if (!member) return json({ error: "ไม่พบสมาชิก" }, 404);
+      const member = task.session ? undefined : task.team.members.find((m) => m.id === body.member) ?? (body.member ? undefined : task.team.members.find((m) => m.lead));
+      if (!member && !task.session) return json({ error: "ไม่พบสมาชิก" }, 404);
       if (path === "/api/interrupt") {
-        if (!run) return json({ error: "งานไม่ได้รันอยู่" }, 409);
+        if (!run || !member) return json({ error: "งานไม่ได้รันอยู่" }, 409);
         run.interrupt(member.id);
         return ok();
       }
-      const text = String(body.text ?? "").trim();
-      if (!text) return json({ error: "ข้อความว่าง" }, 400);
-      if (run) run.say(member.id, text);
+      const typed = String(body.text ?? "").trim().slice(0, 20_000);
+      if (!typed) return json({ error: "ข้อความว่าง" }, 400);
+      const p = store.project(task.projectId)!;
+      const text = `${typed}${extras({ ...task, attachments: context.uploaded(p, body.attachments), skills: context.mentioned(p, typed) })}`;
+      if (run) run.say(member!.id, text);
+      else if (task.session && task.status === "running") terminals.say(task.session, text);
       else if (task.status === "queued" || task.status === "backlog") return json({ error: "งานยังไม่เริ่ม" }, 409);
-      else if (task.status === "closed") return json({ error: "งานปิดแล้ว สร้างงานใหม่" }, 409);
+      // ลากการ์ดที่เสร็จแล้วแต่ยังไม่ merge กลับมาทำต่อ
+      else if (task.status === "closed" && !body.reopen) return json({ error: "งานปิดแล้ว สร้างงานใหม่" }, 409);
       else {
-        // งานจบแล้ว: เปิดต่อด้วย session เดิม
-        // งานที่ AI จัดทีม ส่งให้ Advisor แบ่งงานใหม่เสมอ
-        store.updateTask(task.id, { status: "queued", followup: { member: task.auto ? "advisor" : member.id, text } });
+        // งานจบแล้ว: เปิดต่อด้วย session เดิม งานที่ AI จัดทีมส่งให้ Orchestrator แบ่งงานใหม่เสมอ
+        const to = task.session ? "cli" : task.auto ? "advisor" : member!.id;
+        store.updateTask(task.id, { status: "queued", followup: { member: to, text }, startNow: !!body.startNow, manual: false, hold: false, awaiting: undefined });
         tick();
       }
       return ok();
@@ -345,11 +439,31 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
 
       if (req.method === "POST") {
         const origin = req.headers.get("origin");
-        if ((origin && origin !== `http://${host}`) || !req.headers.get("content-type")?.startsWith("application/json"))
+        const upload = url.pathname === "/api/upload";
+        // สอง content-type นี้ เว็บอื่นส่งข้าม origin โดยไม่ preflight ไม่ได้
+        if ((origin && origin !== `http://${host}`) || !req.headers.get("content-type")?.startsWith(upload ? "application/octet-stream" : "application/json"))
           return json({ error: "forbidden" }, 403);
+        if (upload) {
+          const p = store.project(url.searchParams.get("projectId") ?? "");
+          if (!p) return json({ error: "ไม่พบโปรเจกต์" }, 404);
+          if (Number(req.headers.get("content-length")) > context.MAX_UPLOAD) return json({ error: "ไฟล์ใหญ่เกิน 25 MB" }, 413);
+          try { return json(context.saveUpload(p, url.searchParams.get("name") ?? "", new Uint8Array(await req.arrayBuffer()))); }
+          catch (e) { return json({ error: (e as Error).message }, 400); }
+        }
         try { return await api(url.pathname, await req.json(), req.signal); } catch (e) { return json({ error: (e as Error).message }, 400); }
       }
       if (url.pathname === "/api/state") return json(state());
+      const at = store.project(url.searchParams.get("projectId") ?? "");
+      if (url.pathname === "/api/files") return json(at ? context.files(at, url.searchParams.get("q") ?? "") : []);
+      if (url.pathname === "/api/skills") return json(at ? context.skills(at).map(({ name, description }) => ({ name, description })) : []);
+      if (url.pathname === "/api/upload") {
+        const id = url.searchParams.get("id") ?? "";
+        const type = context.imageType(id);
+        try {
+          if (!at || !type) throw new Error();
+          return new Response(Bun.file(context.uploaded(at, [id])[0]!.path), { headers: { "content-type": type, "x-content-type-options": "nosniff", "content-security-policy": "default-src 'none'" } });
+        } catch { return new Response("not found", { status: 404 }); }
+      }
       if (url.pathname === "/api/log") {
         const t = store.findTask(url.searchParams.get("task") ?? "");
         const p = t && store.project(t.projectId);
@@ -374,6 +488,6 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     port: server.port!,
     tick,
     sweep,
-    stop() { timers.forEach(clearInterval); live.forEach((l) => l.run.stop("server ปิด")); server.stop(true); },
+    stop() { timers.forEach(clearInterval); live.forEach((l) => l.run.stop(SHUTDOWN)); server.stop(true); },
   };
 }

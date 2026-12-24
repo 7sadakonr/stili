@@ -163,7 +163,7 @@ test("the queue follows priority and blockers, and merged work unblocks the next
     const after = await add("รอด่วน", { priority: 1, blockedBy: [urgent.id] });
     expect(low).toMatchObject({ auto: true, num: 1, status: "backlog" });
     expect((await api("/api/tasks/update", { taskId: urgent.id, blockedBy: [after.id] })).status).toBe(400);
-    expect((await api("/api/tasks/move", { taskId: low.id, to: "closed" })).status).toBe(409);
+    expect((await api("/api/tasks/move", { taskId: low.id, to: "pr" })).status).toBe(400);
 
     store.updateTask(urgent.id, { status: "pr", prUrl: "https://example.com/1" });
     for (const t of [low, after]) store.updateTask(t.id, { status: "queued" });

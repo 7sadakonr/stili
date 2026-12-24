@@ -37,13 +37,14 @@ export function worker(id: string, name: string, role: string, model: string): M
 export const cliTeam = (): Team => ({ id: "cli", name: "claude ใน terminal", members: [], finish: "branch", maxRounds: 1, maxMinutes: 1 });
 
 /** ทีมตั้งต้นของงานที่ AI จัดเอง worker ถูกเพิ่มเมื่อ Advisor แบ่งงาน */
-export function autoTeam(): Team {
+export function autoTeam(model?: string): Team {
   const c = config();
   return {
     id: "auto", name: "AI จัดทีม", finish: "pr", maxRounds: 3, maxMinutes: 180, allowAll: true, verify: true,
     members: [
-      { id: "advisor", name: "Advisor", model: c.advisorModel, canEdit: false, lead: true,
-        prompt: "คุณคือ Advisor หัวหน้าทีม: อ่านโค้ด แบ่งงาน เลือกคนทำ ให้คำแนะนำเมื่อลูกทีมติด และสรุปผล ห้ามแก้ไฟล์เอง" },
+      // id ยังเป็น advisor เพื่อให้งานจากรุ่นก่อนคุยต่อได้
+      { id: "advisor", name: "Orchestrator", model: model || c.advisorModel, canEdit: false, lead: true,
+        prompt: "คุณคือ Orchestrator หัวหน้าทีม: อ่านโค้ด แบ่งงาน เลือกคนทำ ให้คำแนะนำเมื่อลูกทีมติด และสรุปผล ห้ามแก้ไฟล์เอง" },
       { id: "reviewer", name: "Reviewer", model: c.reviewerModel, canEdit: false, lead: false, reviewer: true,
         prompt: "คุณตรวจรับงาน: รันและอ่านผลจริงก่อนตัดสิน เกณฑ์ข้อไหนไม่มีหลักฐานถือว่าไม่ผ่าน ห้ามแก้ไฟล์" },
     ],

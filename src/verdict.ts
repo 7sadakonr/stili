@@ -2,13 +2,18 @@ export interface Plan { stories: { title: string; accept: string }[]; checks: st
 export const WORKER_ROLES = ["coder", "tester", "debugger", "designer"] as const;
 export const MODELS = ["haiku", "sonnet", "opus"] as const;
 export const MAX_STEPS_PER_ASSIGN = 8;
+export const MAX_CARDS = 12;
+export const MAX_FOUND = 3;
 export interface Assigned { id: string; title: string; accept: string; instructions: string; role: string; model: string; after: string[] }
+export interface Card { id: string; title: string; body: string; priority: number; after: string[] }
+export interface Found { title: string; body: string; priority: number }
 export type Verdict =
   | { action: "assign"; setup: string; checks: string[]; tasks: Assigned[] }
   | { action: "needs_info"; questions: string[] }
   | ({ action: "plan" } & Plan)
   | { action: "dispatch"; tasks: { to: string; instructions: string }[] }
-  | { action: "done"; title: string; summary: string; risk?: string }
+  | { action: "done"; title: string; summary: string; risk?: string; found?: Found[] }
+  | { action: "cards"; cards: Card[] }
   | { action: "escalate"; reason: string };
 
 const filled = (v: unknown) => typeof v === "string" && !!v.trim();
@@ -22,16 +27,28 @@ function assigned(list: any): Assigned[] | null {
     role: WORKER_ROLES.includes(t.role) ? t.role : "coder", model: MODELS.includes(t.model) ? t.model : "sonnet",
     after: (Array.isArray(t.after) ? t.after : []).map(String),
   }));
-  const ids = new Set(out.map((t) => t.id));
-  if (ids.size !== out.length || out.some((t) => t.after.some((a) => !ids.has(a)))) return null;
-  // ห้ามรอกันเป็นวง
+  return ordered(out) ? out : null;
+}
+
+/** เรียงตามลำดับก่อนหลัง คืน null ถ้า id ซ้ำ อ้างตัวที่ไม่มี หรือรอกันเป็นวง */
+export function ordered<T extends { id: string; after: string[] }>(list: T[]): T[] | null {
+  const ids = new Set(list.map((t) => t.id));
+  if (ids.size !== list.length || list.some((t) => t.after.some((a) => !ids.has(a)))) return null;
   const done = new Set<string>();
-  while (done.size < out.length) {
-    const ready = out.filter((t) => !done.has(t.id) && t.after.every((a) => done.has(a)));
+  const out: T[] = [];
+  while (out.length < list.length) {
+    const ready = list.filter((t) => !done.has(t.id) && t.after.every((a) => done.has(a)));
     if (!ready.length) return null;
-    ready.forEach((t) => done.add(t.id));
+    ready.forEach((t) => { done.add(t.id); out.push(t); });
   }
   return out;
+}
+
+const card = (t: any): Found => ({ title: t.title.trim().slice(0, 120), body: String(t.body ?? "").slice(0, 4000), priority: [1, 2, 3, 4].includes(t.priority) ? t.priority : 3 });
+function cards(list: any): Card[] | null {
+  if (!Array.isArray(list) || !list.length || list.length > MAX_CARDS || !list.every((t) => filled(t?.title))) return null;
+  const out = list.map((t, i) => ({ id: String(t.id ?? i + 1), ...card(t), after: (Array.isArray(t.after) ? t.after : []).map(String) }));
+  return ordered(out) ? out : null;
 }
 
 function lastJson(text: string): any {
@@ -66,7 +83,14 @@ export function parseVerdict(text: string): Verdict | null {
     }
     if (v.action === "dispatch")
       return Array.isArray(v.tasks) && v.tasks.length && v.tasks.every((t: any) => filled(t?.to) && filled(t?.instructions)) ? v : null;
-    if (v.action === "done") return filled(v.title) && filled(v.summary) ? v : null;
+    if (v.action === "done") {
+      if (!filled(v.title) || !filled(v.summary)) return null;
+      return { ...v, found: (Array.isArray(v.found) ? v.found : []).filter((t: any) => filled(t?.title)).slice(0, MAX_FOUND).map(card) };
+    }
+    if (v.action === "cards") {
+      const list = cards(v.cards);
+      return list ? { action: "cards", cards: list } : null;
+    }
     if (v.action === "escalate") return filled(v.reason) ? v : null;
     return null;
   } catch {

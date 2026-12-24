@@ -4,23 +4,27 @@ const STATE_CLASS = { busy: "ok", waiting: "warn", paused: "warn" };
 const TASK_MARK = { backlog: "เก็บไว้", queued: "รอคิว", running: "กำลังทำ", done: "รอรีวิว", pr: "เปิด PR แล้ว", escalated: "ต้องให้คนดู", stopped: "หยุด", closed: "เสร็จ" };
 const PRIORITY = { 1: "ด่วน", 2: "สูง", 3: "ปกติ", 4: "ต่ำ" };
 const STEP_MARK = { todo: "○", doing: "◐", done: "✓", failed: "✗" };
-/** drop: สถานะที่ได้เมื่อลากการ์ดมาวาง คอลัมน์ที่ไม่มีคือ AI ย้ายเอง */
+/** drop: สถานะที่ได้เมื่อลากการ์ดมาวาง */
 const COLUMNS = [
   { id: "backlog", name: "Backlog", drop: "backlog" },
   { id: "todo", name: "Todo", drop: "queued" },
-  { id: "doing", name: "กำลังทำ" },
-  { id: "you", name: "รอคุณ" },
-  { id: "review", name: "รีวิว" },
+  { id: "doing", name: "กำลังทำ", drop: "running" },
+  { id: "you", name: "รอคุณ", drop: "stopped" },
+  { id: "review", name: "รีวิว", drop: "done" },
   { id: "done", name: "เสร็จ", drop: "closed" },
 ];
 const SESSION_TH = { busy: "กำลังทำ", idle: "ว่าง", waiting: "รอคุณตอบ" };
 
-let S = { projects: [], teams: [], roles: [], tasks: [], running: {}, terminals: { sessions: [], questions: [] } };
+let S = { settings: { teamSize: 3 }, projects: [], teams: [], roles: [], tasks: [], running: {}, terminals: { sessions: [], questions: [] } };
 let view = "tasks";
 /** โปรเจกต์ใน sidebar ที่เลือกอยู่ "" คือทุกโปรเจกต์ null คือยังไม่เลือก */
 let project = localStorage.getItem("stili.project");
 let selected = null;
 let logs = [];
+/** ลากการ์ดที่จบแล้วกลับมาทำต่อ: รอคำสั่งของการ์ดไหน */
+let intent = null;
+/** การ์ดใหม่ต่อจากงานที่ merge แล้ว */
+let follows = null;
 
 // สร้าง element ด้วย textContent เท่านั้น ข้อความจาก agent ไม่ถูกตีความเป็น HTML
 function h(tag, props = {}, ...kids) {
@@ -132,24 +136,48 @@ function fill(el, children) {
 let dragging = null;
 const move = (taskId, to, before) => post("/api/tasks/move", { taskId, to, before });
 const priorityTag = (t) => h("span", { className: `tag p${t.priority ?? 3}` }, PRIORITY[t.priority ?? 3]);
+const OPENED = { goal: "AI เปิด · จากเป้าหมาย", found: "AI เปิด · เจอระหว่างทำ", terminal: "เปิดจาก terminal" };
+
+async function moveCard(id, to, before) {
+  const t = S.tasks.find((x) => x.id === id);
+  if (!t) return;
+  const r = await send("/api/tasks/move", { taskId: id, to, before });
+  fail(r.error);
+  if (!r.ok || !r.data.needsText) return;
+  if (r.data.merged) {
+    follows = { id, key: t.key, projectId: t.projectId };
+    render();
+    $("ctext").focus();
+  } else {
+    intent = { id, startNow: to === "running", reopen: t.status === "closed" };
+    await open(id);
+    $("msg").focus();
+  }
+}
 
 function card(t) {
   const asks = asksOf(t).length;
   const blockers = waitingOn(t);
   const steps = t.steps ?? [];
   const note = asks ? `ถาม ${asks} ข้อ`
+    : t.awaiting === "plan" ? "แผนพร้อม รอคุณกดทำ"
     : blockers.length ? `รอ ${blockers.map((b) => b.key).join(", ")}`
+    : t.hold && t.status === "backlog" ? "พักไว้ AI ไม่หยิบ"
     : t.session && t.status === "queued" ? "รอ claude ใน terminal ว่างและเชื่อมแล้ว"
     : t.status === "queued" && t.waitUntil ? mark(t)
     : ["escalated", "stopped"].includes(t.status) ? t.reason?.split("\n")[0]
     : t.status === "pr" ? "เปิด PR แล้ว" : t.status === "done" ? t.reason ?? t.ws?.branch ?? "ตรวจแล้วกดปิดงาน" : null;
-  const el = h("button", { className: `card${t.id === selected ? " sel" : ""}`, onclick: () => open(t.id), draggable: t.status !== "running" },
+  const calm = ["pr", "done", "queued", "backlog"].includes(t.status) && !asks;
+  const el = h("button", { className: `card${t.id === selected ? " sel" : ""}`, onclick: () => open(t.id), draggable: true },
     h("span", { className: "line" }, h("span", { className: "m" }, t.key), priorityTag(t)),
     h("span", { className: "title" }, t.title),
     ...(steps.length > 1 ? steps.map((s) => h("span", { className: `step ${s.status}` },
-      `${STEP_MARK[s.status]} ${s.title}`, h("span", { className: "m" }, t.team.members.find((m) => m.id === s.id)?.model))) : []),
+      `${STEP_MARK[s.status]} ${s.status === "doing" && s.slot ? `ลูกทีม ${s.slot} · ` : s.status === "todo" && t.status === "running" ? "รอคิว · " : ""}${s.title}`,
+      h("span", { className: "m" }, t.team.members.find((m) => m.id === s.id)?.model))) : []),
     t.session ? h("span", { className: "m" }, "▸ claude ใน terminal") : null,
-    note ? h("span", { className: `m ${["pr", "done", "queued"].includes(t.status) && !asks ? "" : "warn"}` }, note) : null,
+    t.openedBy ? h("span", { className: "tag ai" }, OPENED[t.openedBy.kind]) : null,
+    t.attachments?.length ? h("span", { className: "tag" }, `ไฟล์แนบ ${t.attachments.length}`) : null,
+    note ? h("span", { className: `m ${calm ? "" : "warn"}` }, note) : null,
     !project ? h("span", { className: "m" }, projectName(t.projectId)) : null);
   el.ondragstart = (e) => { dragging = t.id; e.dataTransfer.setData("text/plain", t.id); };
   el.ondragend = () => { dragging = null; schedule(); };
@@ -169,43 +197,62 @@ function liveCard(s) {
   return el;
 }
 
+/** ช่องเพิ่มการ์ดเร็วบน Backlog สร้างครั้งเดียว ข้อความที่พิมพ์ค้างจะไม่หายตอนบอร์ดอัปเดต */
+const quick = h("input", { className: "quick", placeholder: "+ เพิ่มลง Backlog แล้วกด Enter", ariaLabel: "เพิ่มการ์ดลง Backlog", autocomplete: "off" });
+quick.onkeydown = async (e) => {
+  if (e.key !== "Enter" || e.isComposing || !quick.value.trim()) return;
+  e.preventDefault();
+  const title = quick.value.trim();
+  const projectId = target();
+  if (!projectId) return fail("เพิ่มโปรเจกต์ก่อน");
+  quick.value = "";
+  if (!(await post("/api/tasks", { projectId, title, backlog: true }))) quick.value = title;
+};
+
+/** สร้างคอลัมน์ครั้งเดียว วาดใหม่เฉพาะการ์ด */
+const columns = COLUMNS.map((c) => {
+  const count = h("span", { className: "m" });
+  const cards = h("div", { className: "cards" });
+  const el = h("div", { className: "column" }, h("h2", {}, c.name, count), c.id === "backlog" ? quick : null, cards);
+  el.ondragover = (e) => { if (dragging) { e.preventDefault(); el.classList.add("over"); } };
+  el.ondragleave = (e) => { if (!el.contains(e.relatedTarget)) el.classList.remove("over"); };
+  el.ondrop = (e) => {
+    if (!dragging) return;
+    e.preventDefault();
+    el.classList.remove("over");
+    const id = dragging;
+    dragging = null;
+    const before = e.target.closest(".card")?.dataset.id;
+    if (before !== id) moveCard(id, c.drop, before);
+    schedule();
+  };
+  return { ...c, el, count, cards };
+});
+$("board").append(...columns.map((c) => c.el));
+
 function renderBoard() {
   // วาดใหม่ระหว่างลากจะทำให้การลากหลุด
   if (dragging) return;
-  const focused = document.activeElement?.dataset.id;
+  const focused = document.activeElement?.closest(".cards") ? document.activeElement.dataset.id : null;
   const list = visible();
-  const scroll = [...document.querySelectorAll("#board .cards")].map((el) => el.scrollTop);
-  $("board").replaceChildren(...COLUMNS.map((c) => {
+  for (const c of columns) {
     const mine = list.filter((t) => columnOf(t) === c.id);
     if (c.id === "done" || c.id === "review") mine.sort((a, b) => b.createdAt - a.createdAt);
     const live = liveSessions().filter((s) => sessionColumn(s) === c.id);
-    const el = h("div", { className: "column" },
-      h("h2", {}, c.name, h("span", { className: "m" }, String(mine.length + live.length))),
-      h("div", { className: "cards" }, live.map(liveCard), mine.map(card),
-        !mine.length && c.id === "todo" && !list.length ? h("p", { className: "m" }, "กด + งานใหม่ แล้ว AI จะหยิบไปทำ") : null));
-    if (c.drop) {
-      el.ondragover = (e) => { if (dragging) { e.preventDefault(); el.classList.add("over"); } };
-      el.ondragleave = (e) => { if (!el.contains(e.relatedTarget)) el.classList.remove("over"); };
-      el.ondrop = (e) => {
-        e.preventDefault();
-        const id = dragging;
-        dragging = null;
-        const before = e.target.closest(".card")?.dataset.id;
-        if (id && before !== id) move(id, c.drop, before);
-        else schedule();
-      };
-    }
-    return el;
-  }));
-  [...document.querySelectorAll("#board .cards")].forEach((el, i) => (el.scrollTop = scroll[i] ?? 0));
-  if (focused) document.querySelector(`#board [data-id="${focused}"]`)?.focus();
+    const scroll = c.cards.scrollTop;
+    c.count.textContent = String(mine.length + live.length);
+    c.cards.replaceChildren(...[...live.map(liveCard), ...mine.map(card),
+      !mine.length && c.id === "todo" && !list.length ? h("p", { className: "m" }, "พิมพ์งานในช่องล่าง แล้ว AI จะหยิบไปทำ") : null].filter(Boolean));
+    c.cards.scrollTop = scroll;
+  }
+  if (focused) document.querySelector(`#board .cards [data-id="${focused}"]`)?.focus();
 }
 
 /** แผงของ session ใน terminal ใช้แถวเดียวกับแท็บ Terminal */
 function renderSessionPanel(s) {
   for (const id of ["questions", "head", "steps", "summary"]) $(id).replaceChildren();
   headKey = stepsKey = "";
-  $("say").hidden = true;
+  $("say").hidden = $("hint").hidden = true;
   fill($("members"), [sessionRow(s)]);
 }
 
@@ -217,12 +264,17 @@ function renderTasks() {
   if (session) return renderSessionPanel(session);
   if (!t) return;
 
+  const asked = intent?.id === t.id;
+  $("hint").hidden = !asked;
+  $("hint").textContent = asked ? "พิมพ์ว่าจะให้ทำอะไรต่อ แล้วกดส่ง การ์ดจึงจะเริ่ม" : "";
+  const closedForTalk = ["queued", "backlog", "closed"].includes(t.status) && !asked;
+
   if (t.session) {
     const s = sessionOf(t);
     fill($("questions"), asksOf(t).map((q) => askBox(q, s ? sessionName(s) : "claude", "/api/term/answer")));
     renderHead(t);
     renderSteps(t);
-    $("say").hidden = ["queued", "backlog", "closed"].includes(t.status);
+    $("say").hidden = closedForTalk;
     $("msg").placeholder = t.status === "running" ? "ส่งข้อความถึง terminal" : "ส่งข้อความเพื่อทำต่อใน terminal";
     $("to").hidden = true;
     $("members").replaceChildren(...[
@@ -237,13 +289,13 @@ function renderTasks() {
 
   fill($("questions"), asksOf(t).map((q) =>
     askBox(q, t.team.members.find((m) => m.id === q.role)?.name ?? q.role, "/api/answer")));
-  $("say").hidden = ["queued", "backlog", "closed"].includes(t.status);
+  $("say").hidden = closedForTalk;
   renderHead(t);
   renderSteps(t);
   renderMembers(t);
   const live = !!S.running[t.id];
   $("msg").placeholder = live ? "ส่งข้อความแทรก" : "ส่งข้อความเพื่อทำต่อ";
-  // งานที่ AI จัดทีม ถ้าไม่ได้รันอยู่ Advisor เป็นคนรับข้อความ
+  // งานที่ AI จัดทีม ถ้าไม่ได้รันอยู่ Orchestrator เป็นคนรับข้อความ
   const to = t.auto && !live ? t.team.members.filter((m) => m.lead) : t.team.members.filter((m) => m.id !== "reviewer" || !t.auto);
   const key = `${t.id}:${to.map((m) => m.id)}`;
   if ($("to").dataset.key !== key) {
@@ -267,7 +319,7 @@ function renderSteps(t) {
   $("steps").replaceChildren(...(steps.length ? [h("h2", {}, `งานย่อย ${steps.filter((s) => s.status === "done").length}/${steps.length}`),
     h("ul", {}, steps.map((s) => h("li", { className: `step ${s.status}` },
       `${STEP_MARK[s.status]} ${s.title}`,
-      h("span", { className: "m" }, `${s.id} · เกณฑ์ผ่าน: ${s.accept}${s.after.length ? ` · รอ ${s.after.map(name).join(", ")}` : ""}${s.attempts ? ` · ไม่ผ่าน ${s.attempts} ครั้ง` : ""}`))))] : []));
+      h("span", { className: "m" }, `${s.status === "doing" && s.slot ? `ลูกทีม ${s.slot}` : s.id} · เกณฑ์ผ่าน: ${s.accept}${s.after.length ? ` · รอ ${s.after.map(name).join(", ")}` : ""}${s.attempts ? ` · ไม่ผ่าน ${s.attempts} ครั้ง` : ""}`))))] : []));
 }
 
 let headKey = "";
@@ -280,6 +332,9 @@ function renderHead(t) {
   const where = t.place === "folder" ? "โฟลเดอร์จริง" : t.ws?.branch ?? "worktree แยก";
   const rounds = !t.auto && t.status === "running" && t.team.members.length > 1 ? ` · รอบ ${t.round}/${t.team.maxRounds}` : "";
   const busy = !!S.running[t.id] || t.status === "running";
+  const where_ = COLUMNS.find((c) => c.id === columnOf(t));
+  const moveTo = h("select", { ariaLabel: "ย้ายไปคอลัมน์", onchange: () => { if (moveTo.value) moveCard(t.id, moveTo.value); headKey = ""; } });
+  options([["", "ย้ายไป…"], ...COLUMNS.filter((c) => c !== where_).map((c) => [c.drop, c.name])], "")(moveTo);
   const waiting = ["backlog", "queued"].includes(t.status);
   const act = (label, onclick, className = "") => h("button", { type: "button", onclick, className }, label);
 
@@ -294,7 +349,9 @@ function renderHead(t) {
       ? `${mark(t)} · ${projectName(t.projectId)} · claude ใน terminal (สิทธิ์ตามที่ตั้งใน terminal)`
       : `${mark(t)} · ${projectName(t.projectId)} · ${t.team.name} · ${where}${rounds}${t.team.allowAll !== false ? " · allow all" : ""}`),
     safeUrl ? h("a", { href: safeUrl, target: "_blank", rel: "noopener noreferrer" }, "เปิด PR ใน GitHub") : null,
-    t.reason ? h("p", { className: t.status === "done" ? "m" : "bad" }, t.reason) : null,
+    t.openedBy ? h("span", { className: "m" }, `${OPENED[t.openedBy.kind]}${t.openedBy.task ? ` (${S.tasks.find((x) => x.id === t.openedBy.task)?.key ?? ""})` : ""}`) : null,
+    t.reason ? h("p", { className: t.status === "done" || t.awaiting || t.status === "closed" ? "m" : "bad" }, t.reason) : null,
+    t.attachments?.length ? h("div", { className: "chips" }, t.attachments.map((f) => chip(t.projectId, f.path.split("/").pop(), f.name))) : null,
     waiting ? h("div", { className: "row" }, priority, blocker) : null,
     t.body ? h("details", {}, h("summary", {}, "รายละเอียดงาน"), h("pre", {}, t.body)) : null,
     t.results?.length ? h("details", {}, h("summary", {}, "ผลตรวจที่ stili รันเอง"), h("pre", {}, t.results.join("\n"))) : null,
@@ -302,8 +359,11 @@ function renderHead(t) {
       h("ol", {}, t.plan.stories.map((s) => h("li", {}, s.title, h("span", { className: "m" }, `เกณฑ์ผ่าน: ${s.accept}`)))),
       t.plan.checks.length ? h("pre", {}, t.plan.checks.join("\n")) : null) : null,
     h("div", { className: "row" },
-      t.status === "backlog" ? act("ให้ AI ทำเลย", () => move(t.id, "queued"), "pri") : null,
+      t.awaiting === "plan" ? act("ทำตามแผน", () => moveCard(t.id, "running"), "pri") : null,
+      t.status === "backlog" ? act("ให้ AI ทำเลย", () => moveCard(t.id, "queued"), "pri") : null,
+      t.status === "backlog" && t.hold ? act("ให้ AI หยิบได้", () => post("/api/tasks/update", { taskId: t.id, hold: false })) : null,
       t.status === "queued" ? act("เก็บไว้ Backlog", () => move(t.id, "backlog")) : null,
+      moveTo,
       busy || t.status === "queued" ? act("หยุดงาน", () => post("/api/stop", { taskId: t.id })) : null,
       !busy && ["done", "pr", "escalated", "stopped"].includes(t.status) ? act("ปิดงาน (เสร็จ)", () => move(t.id, "closed"), t.status === "done" ? "pri" : "") : null,
       !busy && !waiting ? act("เริ่มใหม่ตั้งแต่ต้น", () => post("/api/requeue", { taskId: t.id })) : null,
@@ -319,6 +379,7 @@ function readable(text, members) {
       const name = (to) => members.find((m) => m.id === to || m.name === to)?.name ?? to;
       if (v.action === "plan") return `☰ แผน:\n${v.stories.map((x, i) => `${i + 1}. ${x.title}`).join("\n")}`;
       if (v.action === "assign") return `☰ แบ่งงาน:\n${v.tasks.map((x) => `→ ${x.title} (${x.model})`).join("\n")}`;
+      if (v.action === "cards") return `☰ เปิดการ์ด:\n${v.cards.map((x) => `→ ${x.title}`).join("\n")}`;
       if (v.action === "needs_info") return `? ขอข้อมูลเพิ่ม:\n${v.questions.join("\n")}`;
       if (v.action === "dispatch") return v.tasks.map((x) => `→ ส่งให้ ${name(x.to)}: ${x.instructions}`).join("\n");
       if (v.action === "done") return `✓ ปิดงาน: ${v.summary}`;
@@ -445,8 +506,21 @@ function renderProjects() {
   if (focused !== null) $("projects").querySelector(`[data-id="${focused}"]`)?.focus();
 }
 
+function renderControls() {
+  const size = $("teamSize");
+  if (!size.options.length) options(Array.from({ length: 8 }, (_, i) => [String(i + 1), `${i + 1} คน`]), "3")(size);
+  if (document.activeElement !== size) size.value = String(S.settings.teamSize);
+  const chosen = S.projects.find((p) => p.id === project);
+  $("autoPickRow").hidden = !chosen || view !== "tasks";
+  $("autoPick").checked = chosen?.autoPick !== false;
+}
+$("teamSize").onchange = () => post("/api/settings", { teamSize: Number($("teamSize").value) });
+$("autoPick").onchange = () => post("/api/settings", { projectId: project, autoPick: $("autoPick").checked });
+
 function render() {
   renderProjects();
+  renderControls();
+  renderComposer();
   const asking = S.terminals.questions.length;
   $("tabTerm").textContent = `Terminal ${S.terminals.sessions.length}${asking ? ` · รอคุณ ${asking}` : ""}`;
   const teamAsking = Object.values(S.running).reduce((n, r) => n + r.questions.length, 0);
@@ -477,6 +551,8 @@ async function refresh() {
 
 async function open(id) {
   selected = id; logs = []; headKey = ""; stepsKey = "";
+  if (intent && intent.id !== id) intent = null;
+  replies.clear();
   history.replaceState(null, "", id ? `#${id}` : "/");
   if (id) {
     const got = await (await fetch(`/api/log?task=${encodeURIComponent(id)}`)).json();
@@ -503,7 +579,185 @@ document.addEventListener("keydown", (e) => {
 });
 $("say").onsubmit = async (e) => {
   e.preventDefault();
-  if (await post("/api/say", { taskId: selected, member: $("to").value, text: $("msg").value })) $("msg").value = "";
+  const task = current();
+  const more = intent?.id === selected ? { startNow: intent.startNow, reopen: intent.reopen } : {};
+  if (await post("/api/say", { taskId: selected, member: task?.session ? "" : $("to").value, text: $("msg").value, attachments: replies.ids(), ...more })) {
+    $("msg").value = "";
+    replies.clear();
+    intent = null;
+    render();
+  }
+};
+
+/* ---------- ไฟล์แนบ ---------- */
+
+const uploadUrl = (projectId, id) => `/api/upload?projectId=${encodeURIComponent(projectId)}&id=${encodeURIComponent(id)}`;
+function chip(projectId, id, name, remove) {
+  return h("span", { className: "chip", title: name },
+    /\.(png|jpe?g|gif|webp)$/i.test(id) ? h("img", { src: uploadUrl(projectId, id), alt: "" }) : null,
+    h("span", {}, name),
+    remove ? h("button", { type: "button", ariaLabel: `เอา ${name} ออก`, onclick: remove }, "×") : null);
+}
+/** รายการไฟล์ที่อัปโหลดแล้วของช่องหนึ่งช่อง owner บอกโปรเจกต์ที่จะเก็บ */
+function attacher(list, owner) {
+  let items = [], projectId = null;
+  const draw = () => $(list).replaceChildren(...items.map((f) => chip(projectId, f.id, f.name, () => { items = items.filter((x) => x !== f); draw(); })));
+  const self = {
+    ids: () => items.map((f) => f.id),
+    clear() { items = []; draw(); },
+    /** ไฟล์อยู่ในโปรเจกต์ใดโปรเจกต์หนึ่ง เปลี่ยนโปรเจกต์แล้วต้องแนบใหม่ */
+    keep(id) { if (items.length && id !== projectId) self.clear(); },
+    async add(files) {
+      const id = owner();
+      if (!id) return fail("เลือกโปรเจกต์ก่อน");
+      self.keep(id);
+      projectId = id;
+      for (const file of files) {
+        if (items.length >= 10) return fail("แนบได้ไม่เกิน 10 ไฟล์");
+        const r = await fetch(`/api/upload?projectId=${encodeURIComponent(id)}&name=${encodeURIComponent(file.name)}`, { method: "POST", headers: { "content-type": "application/octet-stream" }, body: file });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) return fail(data.error || "อัปโหลดไม่สำเร็จ");
+        items.push(data);
+        draw();
+      }
+      fail("");
+    },
+  };
+  return self;
+}
+const fresh = attacher("cchips", () => target());
+const replies = attacher("mchips", () => current()?.projectId);
+const inDialog = attacher("dchips", () => $("taskProject").value);
+
+let picking = null;
+for (const [button, box] of [["cattach", fresh], ["mattach", replies], ["dattach", inDialog]]) $(button).onclick = () => { picking = box; $("picker").click(); };
+$("picker").onchange = () => { picking?.add([...$("picker").files]); $("picker").value = ""; };
+/** วางรูปจาก clipboard หรือลากไฟล์มาใส่ */
+function accepts(el, box) {
+  el.addEventListener("paste", (e) => { if (e.clipboardData.files.length) { e.preventDefault(); box.add([...e.clipboardData.files]); } });
+  el.addEventListener("dragover", (e) => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); el.classList.add("over"); } });
+  el.addEventListener("dragleave", (e) => { if (!el.contains(e.relatedTarget)) el.classList.remove("over"); });
+  el.addEventListener("drop", (e) => {
+    el.classList.remove("over");
+    if (e.dataTransfer.files.length) { e.preventDefault(); box.add([...e.dataTransfer.files]); }
+  });
+}
+accepts($("composer"), fresh);
+accepts($("say"), replies);
+accepts($("taskDialog"), inDialog);
+
+/* ---------- ช่องสั่งงาน ---------- */
+
+/** โปรเจกต์ที่การ์ดใหม่จะเข้า */
+const target = () => follows?.projectId || project || $("cproject").value || S.projects[0]?.id;
+
+/** ตัวเลือกว่าให้ใครทำ ของโปรเจกต์หนึ่ง */
+function workers(projectId) {
+  const clis = S.terminals.sessions.filter((s) => s.projectId === projectId && s.kind !== "background");
+  return [["", "ทีม AI (จัดเองตามงาน)"],
+    ...clis.map((s) => [`s:${s.sessionId}`, `claude ใน terminal: ${sessionName(s)} (${!s.linked && !s.working ? "ยังไม่เชื่อม" : s.working ? "กำลังทำ จะส่งเมื่อว่าง" : "ว่าง"})`]),
+    ...S.teams.map((t) => [t.id, `ทีมที่บันทึกไว้: ${t.name}`])];
+}
+function fillWorkers(select, projectId, value) {
+  options(workers(projectId), value)(select);
+  for (const o of select.options) o.disabled = o.textContent.endsWith("(ยังไม่เชื่อม)");
+}
+
+let composerKey = "";
+function renderComposer() {
+  $("composer").hidden = !S.projects.length;
+  const select = $("cproject");
+  select.hidden = !!project || !!follows;
+  const key = JSON.stringify([project, follows, S.projects.map((p) => p.id), workers(target())]);
+  if (key !== composerKey) {
+    composerKey = key;
+    options(S.projects.map((p) => [p.id, p.name]), project || select.value)(select);
+    fillWorkers($("cwho"), target(), $("cwho").value);
+  }
+  fresh.keep(target());
+  $("follow").hidden = !follows;
+  $("follow").replaceChildren(...(follows ? [`ต่อจาก ${follows.key} `, h("button", { type: "button", ariaLabel: "ยกเลิกการต่อจากงานเดิม", onclick: () => { follows = null; render(); } }, "×")] : []));
+  const team = $("cwho").value === "";
+  $("cmode").disabled = $("cmodel").disabled = !team;
+}
+$("cproject").onchange = () => { composerKey = ""; renderComposer(); };
+$("cwho").onchange = renderComposer;
+
+async function create(backlog) {
+  const text = $("ctext").value.trim();
+  if (!text) return fail("พิมพ์งานก่อน");
+  const [first, ...rest] = text.split("\n");
+  const long = first.length > 120;
+  const who = $("cwho").value;
+  const r = await send("/api/tasks", {
+    projectId: target(), title: long ? `${first.slice(0, 80)}…` : first, body: long ? text : rest.join("\n").trim(), backlog,
+    ...(who.startsWith("s:") ? { sessionId: who.slice(2) } : who ? { teamId: who } : { mode: $("cmode").value, model: $("cmodel").value }),
+    attachments: fresh.ids(), followsId: follows?.id,
+  });
+  fail(r.error);
+  if (!r.ok) return;
+  $("ctext").value = "";
+  $("cmode").value = "do";
+  fresh.clear();
+  follows = null;
+  render();
+}
+$("composer").onsubmit = (e) => { e.preventDefault(); create(false); };
+$("cbacklog").onclick = () => create(true);
+
+/* เมนู @ ไฟล์ และ / skill */
+let choices = [], at = 0, token = null, asked = 0;
+const skillCache = new Map();
+
+function closeMenu() { choices = []; token = null; asked++; $("menu").hidden = true; }
+function drawMenu() {
+  $("menu").hidden = !choices.length;
+  $("menu").replaceChildren(...choices.map((c, i) => {
+    const b = h("button", { type: "button", role: "option", ariaSelected: String(i === at), onmousedown: (e) => { e.preventDefault(); pick(i); } },
+      c.label, h("span", { className: "m" }, c.note ?? ""));
+    return b;
+  }));
+  $("menu").children[at]?.scrollIntoView({ block: "nearest" });
+}
+function pick(i) {
+  const c = choices[i];
+  const box = $("ctext");
+  box.setRangeText(`${c.label} `, token.start, box.selectionStart, "end");
+  closeMenu();
+  box.focus();
+}
+async function suggest() {
+  const box = $("ctext");
+  const found = box.value.slice(0, box.selectionStart).match(/(?:^|\s)(@[^\s]*|\/[\w:.-]*)$/)?.[1];
+  if (!found) return closeMenu();
+  const projectId = target();
+  const seq = ++asked;
+  const query = found.slice(1);
+  let list;
+  if (found[0] === "@") {
+    const files = await (await fetch(`/api/files?projectId=${encodeURIComponent(projectId)}&q=${encodeURIComponent(query)}`)).json();
+    list = files.map((f) => ({ label: `@${f}` }));
+  } else {
+    if (!skillCache.has(projectId)) skillCache.set(projectId, fetch(`/api/skills?projectId=${encodeURIComponent(projectId)}`).then((r) => r.json()));
+    list = (await skillCache.get(projectId)).filter((s) => s.name.toLowerCase().includes(query.toLowerCase())).slice(0, 30).map((s) => ({ label: `/${s.name}`, note: s.description }));
+  }
+  // คำตอบของการพิมพ์ครั้งเก่า
+  if (seq !== asked) return;
+  choices = list;
+  at = 0;
+  token = { start: box.selectionStart - found.length };
+  drawMenu();
+}
+$("ctext").oninput = suggest;
+$("ctext").onblur = closeMenu;
+$("ctext").onkeydown = (e) => {
+  if (e.isComposing) return;
+  if (choices.length) {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); at = (at + (e.key === "ArrowDown" ? 1 : choices.length - 1)) % choices.length; return drawMenu(); }
+    if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); return pick(at); }
+    if (e.key === "Escape") { e.preventDefault(); return closeMenu(); }
+  }
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); create(false); }
 };
 
 /* ---------- กล่องงานใหม่และโปรเจกต์ ---------- */
@@ -515,11 +769,7 @@ function fillForProject(projectId) {
   const open = S.tasks.filter((t) => t.projectId === projectId && t.status !== "closed");
   options([["", "ไม่ต้องรอ"], ...open.map((t) => [t.id, `${t.key} ${t.title}`])], "")($("taskBlocker"));
 
-  const clis = S.terminals.sessions.filter((s) => s.projectId === projectId && s.kind !== "background");
-  options([["", "ทีม AI (จัดเองตามงาน)"],
-    ...clis.map((s) => [`s:${s.sessionId}`, `claude ใน terminal: ${sessionName(s)} (${!s.linked && !s.working ? "ยังไม่เชื่อม" : s.working ? "กำลังทำ จะส่งเมื่อว่าง" : "ว่าง"})`]),
-    ...S.teams.map((t) => [t.id, `ทีมที่บันทึกไว้: ${t.name}`])], "")($("taskTeam"));
-  for (const o of $("taskTeam").options) o.disabled = o.textContent.endsWith("(ยังไม่เชื่อม)");
+  fillWorkers($("taskTeam"), projectId, "");
   pickWorker();
 }
 
@@ -528,7 +778,7 @@ function pickWorker() {
   const cli = $("taskTeam").value.startsWith("s:");
   $("teamOnly").hidden = cli;
 }
-$("taskProject").onchange = () => fillForProject($("taskProject").value);
+$("taskProject").onchange = () => { inDialog.keep($("taskProject").value); fillForProject($("taskProject").value); };
 $("taskTeam").onchange = pickWorker;
 $("addTask").onclick = () => {
   if (!S.projects.length) return fail("เพิ่มโปรเจกต์ก่อน");
@@ -538,6 +788,7 @@ $("addTask").onclick = () => {
   fillForProject($("taskProject").value);
   $("taskTeam").value = "";
   $("taskDialog").returnValue = "";
+  inDialog.clear();
   $("taskDialog").showModal();
 };
 $("taskDialog").onclose = async () => {
@@ -547,12 +798,13 @@ $("taskDialog").onclose = async () => {
   const r = await send("/api/tasks", {
     projectId: $("taskProject").value, ...(who.startsWith("s:") ? { sessionId: who.slice(2) } : { teamId: who }), title: $("taskTitle").value, body: $("taskBody").value,
     priority: $("taskPriority").value, blockedBy: $("taskBlocker").value ? [$("taskBlocker").value] : [], backlog: choice === "backlog",
-    interview: $("taskInterview").checked, place: $("placeFolder").checked ? "folder" : "worktree",
+    interview: $("taskInterview").checked, place: $("placeFolder").checked ? "folder" : "worktree", attachments: inDialog.ids(),
   });
   fail(r.error);
   if (!r.ok) return;
   $("taskTitle").value = $("taskBody").value = "";
   $("taskPriority").value = "3";
+  inDialog.clear();
   view = "tasks";
   // ให้เห็นการ์ดใหม่บนบอร์ดแม้กำลังกรองโปรเจกต์อื่น
   if (project && project !== r.data.projectId) choose(r.data.projectId);

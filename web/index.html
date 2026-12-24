@@ -14,6 +14,7 @@
     <button id="tabTerm" class="tab">Terminal</button>
   </div>
   <div id="projects"></div>
+  <label id="teamSizeRow" class="m">ลูกทีมทำพร้อมกันสูงสุด<select id="teamSize"></select></label>
   <button id="addProject">+ เพิ่มโฟลเดอร์</button>
 </nav>
 <div id="content">
@@ -23,21 +24,43 @@
     <span id="path" class="m"></span>
   </div>
   <span class="sp"></span>
+  <label id="autoPickRow" class="m" hidden><input type="checkbox" id="autoPick"> AI หยิบจาก Backlog เอง</label>
   <button id="addTask" class="pri" title="กด C">+ งานใหม่</button>
 </header>
 <div id="error" role="alert" hidden></div>
 
 <main id="tasks">
-  <div id="board"></div>
+  <div id="main">
+    <div id="board"></div>
+    <form id="composer">
+      <div id="menu" role="listbox" aria-label="ตัวเลือก" hidden></div>
+      <div id="cchips" class="chips"></div>
+      <textarea id="ctext" rows="2" aria-label="สั่งงานใหม่" placeholder="พิมพ์งาน แล้วกด Enter · @ อ้างไฟล์ · / เรียก skill · วางหรือลากรูปมาใส่ได้"></textarea>
+      <div class="tools">
+        <button type="button" id="cattach">แนบ</button>
+        <span id="follow" class="tag" hidden></span>
+        <select id="cproject" aria-label="โปรเจกต์"></select>
+        <select id="cmode" aria-label="โหมด"><option value="do">ทำเลย</option><option value="plan">วางแผนอย่างเดียว</option><option value="goal">แตกเป็นหลายการ์ด</option></select>
+        <select id="cwho" aria-label="ให้ใครทำ"></select>
+        <select id="cmodel" aria-label="model ของ Orchestrator"><option value="">model ตามค่าเริ่มต้น</option><option>opus</option><option>sonnet</option><option>haiku</option></select>
+        <span class="sp"></span>
+        <button type="button" id="cbacklog">ลง Backlog</button>
+        <button class="pri">ส่ง</button>
+      </div>
+    </form>
+  </div>
   <aside id="panel" aria-label="รายละเอียดงาน" hidden>
     <div class="row"><span class="sp"></span><button id="closePanel">ปิดแผง</button></div>
     <div id="questions"></div>
     <div id="head"></div>
     <div id="steps"></div>
     <div id="members"></div>
+    <p id="hint" class="warn" role="status" hidden></p>
+    <div id="mchips" class="chips"></div>
     <form id="say" hidden>
       <select id="to" aria-label="ส่งถึง"></select>
       <input id="msg" aria-label="ข้อความ" required autocomplete="off">
+      <button type="button" id="mattach">แนบ</button>
       <button class="pri">ส่ง</button>
     </form>
     <div id="summary"></div>
@@ -62,6 +85,8 @@
       <label>รองานนี้เสร็จก่อน<select id="taskBlocker"></select></label>
     </div>
     <label>ให้ใครทำ<select id="taskTeam"></select></label>
+    <div id="dchips" class="chips"></div>
+    <div class="row"><button type="button" id="dattach">แนบรูปหรือไฟล์</button></div>
     <details id="teamOnly">
       <summary>เพิ่มเติม</summary>
       <button type="button" id="manage">จัดการทีมที่บันทึกไว้</button>
@@ -115,6 +140,7 @@
   </form>
   <datalist id="models"><option value="opus"></option><option value="sonnet"></option><option value="haiku"></option></datalist>
 </dialog>
+<input type="file" id="picker" multiple hidden>
 <script src="/app.js"></script>
 </body>
 </html>

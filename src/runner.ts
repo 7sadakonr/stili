@@ -22,7 +22,8 @@ const defaults: Deps = { agent: (o) => new ClaudeAgent(o), prepare: git.prepare,
 
 export type AgentState = "busy" | "idle" | "waiting" | "paused";
 const CHECK_TIMEOUT_MS = 10 * 60_000;
-export const CONTINUE = "การใช้งานติด limit จึงพักไป ตอนนี้ใช้ได้แล้ว ทำงานต่อจากที่ค้างไว้";
+export const CONTINUE = "งานถูกพักไป (ติด limit หรือถูกหยุด) ตอนนี้ทำต่อได้ ทำงานต่อจากที่ค้างไว้";
+export const SHUTDOWN = "server ปิด";
 
 export interface Work { target: Member; first: string; said?: string; resumed: boolean; solo: boolean }
 
@@ -89,7 +90,7 @@ export class Run {
 
   private tool(m: Member, { tool, input }: ToolRequest): Promise<ToolReply> {
     const allowAll = this.task.team.allowAll !== false;
-    const ctx = { root: this.dirOf(m.id), canEdit: m.canEdit, place: this.task.place, allowAll };
+    const ctx = { root: this.dirOf(m.id), canEdit: m.canEdit, place: this.task.place, allowAll, uploads: join(store.stiliDir(this.project), "uploads") };
     const d = decide(tool, input, ctx);
     if (d === "allow") return Promise.resolve({ behavior: "allow", updatedInput: input });
     if (d === "deny") {
@@ -143,6 +144,8 @@ export class Run {
   }
 
   protected update(patch: Partial<store.Task>) {
+    // ปิด server แล้ว server ตัวใหม่เป็นเจ้าของไฟล์งาน
+    if (this.stopped === SHUTDOWN) return;
     Object.assign(this.task, store.updateTask(this.task.id, patch));
     this.deps.emit("state", {});
   }
@@ -331,6 +334,8 @@ export class Run {
 
       await this.work({ target, first, said, resumed, solo });
     } catch (e) {
+      // ปิด server: คงสถานะกำลังทำไว้ server ตัวใหม่จะทำต่อ (ทีม AI) หรือบอกว่าถูกปิด
+      if (this.stopped === SHUTDOWN) return;
       if (e instanceof RateLimited && e.until && !this.stopped) {
         const until = e.until + 60_000;
         // ข้อความของผู้ใช้ที่ยังไม่ถึง agent ต้องส่งใหม่ ไม่ใช่ทิ้ง
