@@ -22,7 +22,7 @@ const FILES: Record<string, string> = { "/": "index.html", "/app.js": "app.js", 
 
 interface Live { run: Run; fresh: any[]; history: any[]; summarizing: boolean; finished: Promise<void> }
 
-export function createServer(opts: { port: number; token: string; deps?: Partial<Deps>; list?: ConstructorParameters<typeof Terminals>[0]["list"]; wakeHoldMs?: number; pickDelayMs?: number; sweepMs?: number }) {
+export function createServer(opts: { port: number; token: string; deps?: Partial<Deps>; list?: ConstructorParameters<typeof Terminals>[0]["list"]; wakeHoldMs?: number; pickDelayMs?: number; sweepMs?: number; graceMs?: number }) {
   const live = new Map<string, Live>();
   const clients = new Set<ReadableStreamDefaultController>();
 
@@ -278,8 +278,12 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
   }
 
   const tabs = () => store.config().run === "tabs";
-  /** งานที่ต้องรอแท็บคนงาน ไม่เปิดเป็น agent เบื้องหลังเอง */
-  const forTabs = (t: store.Task) => tabs() && !!t.auto && !t.background;
+  const startedAt = Date.now();
+  /** แท็บที่เปิดค้างอยู่ใช้เวลาครู่หนึ่งกว่าจะรายงานตัวกับ server ที่เพิ่งเปิด */
+  const warmingUp = () => Date.now() - startedAt < (opts.graceMs ?? 15_000);
+  const hasWorker = (p: store.Project) => terminals.view().some((s) => s.worker && s.cwd && (store.repoRoot(s.cwd) ?? s.cwd) === p.path);
+  /** งานที่ต้องรอแท็บคนงาน: มีแท็บของโปรเจกต์นี้อยู่แต่ยังไม่ว่าง ไม่มีแท็บเลยจึงทำเบื้องหลัง */
+  const forTabs = (t: store.Task) => tabs() && !!t.auto && !t.background && (warmingUp() || hasWorker(store.project(t.projectId)!));
 
   /** งานของทีม AI ไปให้ claude ใน terminal ที่ว่าง แบบ tabs ไปเฉพาะแท็บคนงาน แบบอื่นรับเฉพาะงานใหม่ */
   function route(t: store.Task): string | undefined {
