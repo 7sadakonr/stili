@@ -158,6 +158,15 @@ async function moveCard(id, to, before) {
   }
 }
 
+/** ลำดับที่ควร merge และ PR ที่ชนกัน มีความหมายเมื่อรอ merge มากกว่าหนึ่งใบ */
+function prNotes(t) {
+  if (!t.pr || S.tasks.filter((x) => x.projectId === t.projectId && x.pr).length < 2) return [];
+  return [
+    h("span", { className: "m" }, t.pr.order === 1 ? "① merge ใบนี้ก่อน" : `merge ลำดับ ${t.pr.order}`),
+    ...t.pr.clash.map((c) => h("span", { className: "m warn" }, `ชนกับ ${c.key}: ${c.files.map((f) => f.split("/").pop()).join(", ")}`)),
+  ];
+}
+
 function card(t) {
   const asks = asksOf(t).length;
   const blockers = waitingOn(t);
@@ -183,6 +192,7 @@ function card(t) {
     t.openedBy ? h("span", { className: "tag ai" }, OPENED[t.openedBy.kind]) : null,
     t.attachments?.length ? h("span", { className: "tag" }, `ไฟล์แนบ ${t.attachments.length}`) : null,
     note ? h("span", { className: `m ${calm ? "" : "warn"}` }, note) : null,
+    ...prNotes(t),
     !project ? h("span", { className: "m" }, projectName(t.projectId)) : null);
   el.ondragstart = (e) => { dragging = t.id; e.dataTransfer.setData("text/plain", t.id); };
   el.ondragend = () => { dragging = null; schedule(); };
@@ -529,8 +539,11 @@ function renderControls() {
   const chosen = S.projects.find((p) => p.id === project);
   $("autoPickRow").hidden = !chosen || view !== "tasks";
   $("autoPick").checked = chosen?.autoPick !== false;
+  $("keepUpRow").hidden = $("autoPickRow").hidden || chosen.git === false;
+  $("keepUp").checked = chosen?.keepUp !== false;
 }
 $("teamSize").onchange = () => post("/api/settings", { teamSize: Number($("teamSize").value) });
+$("keepUp").onchange = () => post("/api/settings", { projectId: project, keepUp: $("keepUp").checked });
 $("autoPick").onchange = () => post("/api/settings", { projectId: project, autoPick: $("autoPick").checked });
 
 function render() {

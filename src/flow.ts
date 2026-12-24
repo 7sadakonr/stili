@@ -118,7 +118,8 @@ export class Flow extends Run {
   private async assign(v: Assign) {
     const start = this.members.filter((m) => /^w\d+$/.test(m.id)).length;
     const ids = new Map(v.tasks.map((t, i) => [t.id, `w${start + i + 1}`]));
-    const isolated = this.task.place === "worktree" && v.tasks.length > 1;
+    // ระหว่างแก้ conflict ของ PR ต้องทำในโฟลเดอร์ที่ merge ค้างอยู่
+    const isolated = this.task.place === "worktree" && v.tasks.length > 1 && !this.task.syncing;
     const added = v.tasks.map((t) => worker(ids.get(t.id)!, `${ids.get(t.id)} ${t.role}`, t.role, t.model));
     this.update({
       team: { ...this.task.team, members: [...this.members, ...added] },

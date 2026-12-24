@@ -69,6 +69,7 @@ const ASSIGN = (size: number) => `{"action":"assign","setup":"คำสั่ง
 
 /** ไฟล์แนบและ skill ของงาน ให้ agent เปิดอ่านเอง */
 export const extras = (t: Task) =>
+  (t.nearby ? `\n\n# การ์ดอื่นที่ยังไม่ merge (เลี่ยงการแก้ที่ไม่จำเป็นในไฟล์เหล่านี้ และเขียนให้รวมกันได้)\n${t.nearby}` : "") +
   (t.attachments?.length ? `\n\n# ไฟล์แนบ (เปิดดูด้วย Read ก่อนทำ)\n${t.attachments.map((f) => `- ${f.path}`).join("\n")}` : "") +
   (t.skills?.length ? `\n\n# ผู้ใช้สั่งให้ใช้ skill (Read ไฟล์แล้วทำตาม)\n${t.skills.map((f) => `- /${f.name}: ${f.path}`).join("\n")}` : "");
 

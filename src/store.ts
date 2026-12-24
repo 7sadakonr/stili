@@ -48,6 +48,12 @@ export interface Task {
   blockedBy?: string[];
   steps?: Step[];
   checks?: string[]; setup?: string;
+  /** ยอด branch หลักที่เคยรวมเข้าการ์ดนี้ ไม่ลองซ้ำกับยอดเดิม */
+  syncedBase?: string;
+  /** กำลังแก้ PR ให้เข้ากับ branch หลัก */
+  syncing?: boolean;
+  /** การ์ดอื่นกำลังแก้อะไร ใส่ในคำสั่งงาน */
+  nearby?: string;
   /** คำสั่งตรวจที่ล้มอยู่แล้วก่อนเริ่ม ไม่ใช้ตัดสินงานย่อย */
   baseline?: string[];
   /** ผลตรวจที่ server รันเอง ใส่ในเนื้อ PR */
@@ -71,7 +77,9 @@ export interface Task {
   /** stili เลือก claude ใน terminal ให้เอง เริ่มใหม่แล้วเลือกใหม่ได้ */
   routed?: boolean;
 }
-export interface Project { id: string; name: string; path: string; git?: boolean; autoPick?: boolean }
+export interface Project { id: string; name: string; path: string; git?: boolean; autoPick?: boolean;
+  /** ตามแก้ PR ให้เข้ากับ branch หลัก ค่าเริ่มต้นเปิด */
+  keepUp?: boolean }
 export interface Config {
   maxTasks: number; compact: number; summarizerModel: string;
   claudeConfigDir?: string;
@@ -129,8 +137,10 @@ export function rememberConfigDir(dir: string) {
 export const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 
 export const projects = () => readJson<Project[]>(join(home(), "projects.json"), []);
-export function setAutoPick(pid: string, autoPick: boolean) {
-  writeJson(join(home(), "projects.json"), projects().map((p) => (p.id === pid ? { ...p, autoPick } : p)));
+export const setAutoPick = (pid: string, autoPick: boolean) => setProject(pid, { autoPick });
+export const setKeepUp = (pid: string, keepUp: boolean) => setProject(pid, { keepUp });
+function setProject(pid: string, patch: Partial<Project>) {
+  writeJson(join(home(), "projects.json"), projects().map((p) => (p.id === pid ? { ...p, ...patch } : p)));
 }
 export const teamSize = (v: unknown = config().teamSize) => Math.min(8, Math.max(1, Math.floor(Number(v)) || 3));
 export const project = (pid: string) => projects().find((p) => p.id === pid);

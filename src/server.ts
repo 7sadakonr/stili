@@ -8,6 +8,7 @@ import { extras } from "./prompts";
 import { CONTINUE, Run, SHUTDOWN, type Deps } from "./runner";
 import { Terminals } from "./sessions";
 import * as store from "./store";
+import * as sync from "./sync";
 import { summarize } from "./summarizer";
 import * as teams from "./teams";
 import { MODELS } from "./verdict";
@@ -98,7 +99,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     const p = store.project(t.projectId)!;
     delivering.add(sid);
     try {
-      const ws = t.ws ?? await (opts.deps?.prepare ?? git.prepare)(p, t);
+      const ws = t.ws ?? await prepare(p, t);
       const now = store.findTask(t.id);
       // ระหว่างเตรียมโฟลเดอร์ การ์ดอาจถูกลากออกไปแล้ว
       if (now?.status !== "queued" || now.session !== sid) return;
@@ -125,10 +126,22 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       && !delivering.has(s.sessionId) && !cliTasks(s.sessionId, "running").length)?.sessionId;
   }
 
+  const keyed = (p: store.Project) => store.tasks(p).map((t) => ({ ...t, key: store.taskKey(p, t) }));
+
+  /** เตรียม worktree และบอกงานนี้ว่าการ์ดอื่นแก้อะไรอยู่ */
+  async function prepare(p: store.Project, t: store.Task) {
+    const ws = await (opts.deps?.prepare ?? git.prepare)(p, t);
+    const nearby = await sync.nearby(t, keyed(p).filter((o) => o.status === "running" || o.status === "pr"));
+    t.nearby = nearby;
+    store.updateTask(t.id, { nearby });
+    return ws;
+  }
+
   function start(task: store.Task, project: store.Project) {
     const l: Live = { fresh: [], history: [], summarizing: false } as any;
     l.run = new (task.auto ? Flow : Run)(task, project, {
       ...opts.deps,
+      prepare,
       emit: (type, data: any) => {
         if (type === "event") { l.fresh.push(data); l.history = [...l.history, data].slice(-60); }
         emit(type, data);
@@ -177,14 +190,15 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     const finished = new Set(all.filter((t) => t.status === "closed").map((t) => t.id));
     const ready = all.filter((t) => t.status === "queued" && !(t.waitUntil! > Date.now()) && (t.blockedBy ?? []).every((b) => finished.has(b)));
     const open = new Set(terminals.view().map((s) => s.sessionId));
-    for (const t of ready.filter((t) => t.session).sort(queueOrder)) {
+    // การ์ดที่กำลังรวม branch หลักอยู่ รอให้จบก่อนใช้ worktree
+    for (const t of ready.filter((t) => t.session && !updating.has(t.id)).sort(queueOrder)) {
       // terminal ที่เลือกให้ปิดไปแล้ว หรือไปทำอย่างอื่นก่อนได้รับงาน ปล่อยให้เลือกใหม่
       const sid = t.session!;
       if (t.routed && (!open.has(sid) || (!t.followup && !delivering.has(sid) && !terminals.ready(sid)))) store.updateTask(t.id, unassigned(t));
       else deliver(t);
     }
     for (let task of ready.filter((t) => !t.session).sort(queueOrder)) {
-      if (live.has(task.id)) continue;
+      if (live.has(task.id) || updating.has(task.id)) continue;
       const sid = route(task);
       if (sid) {
         deliver(store.updateTask(task.id, { session: sid, routed: true }));
@@ -205,21 +219,87 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       ? { status: "queued", followup: { member: "advisor", text: CONTINUE, resume: true } }
       : { status: "stopped", reason: "server ถูกปิดระหว่างทำงาน ส่งข้อความเพื่อทำต่อได้" });
 
+  const updating = new Set<string>();
+  const prs = new Map<string, sync.PrInfo>();
+
+  /** ส่งงานแก้ PR เข้าคิวเดิม terminal ที่ปิดไปแล้วเปลี่ยนเป็นทีมเบื้องหลัง */
+  function requestFix(t: store.Task, out: Extract<sync.Outcome, { kind: "fix" }>) {
+    const gone = !!t.session && !terminals.view().some((s) => s.sessionId === t.session);
+    const moved: Partial<store.Task> = !gone ? {}
+      : { session: undefined, routed: false, steps: undefined, ...(t.auto ? {} : { auto: true, team: teams.autoTeam() }) };
+    const team = moved.team ?? t.team;
+    const member = t.session && !gone ? "cli" : team.members.find((m) => m.lead)!.id;
+    store.updateTask(t.id, {
+      ...moved, status: "queued", ws: out.ws, syncedBase: out.base, syncing: true, round: 0,
+      followup: { member, text: out.text }, reason: undefined, awaiting: undefined, hold: false,
+    });
+  }
+
+  /** ตามแก้ PR ที่เปิดค้างให้เข้ากับ branch หลัก ครั้งละไม่เกินหนึ่งงานแก้ต่อโปรเจกต์ */
+  async function keepUp(p: store.Project) {
+    const open = () => keyed(p).filter((t) => t.place === "worktree" && !!t.prUrl && !!t.ws?.branch);
+    if (!open().length) return;
+    const base = open()[0]!.ws!.base!;
+    await git.run(p.path, ["git", "fetch", "origin", base]).catch(() => {});
+    const tip = await git.run(p.path, ["git", "rev-parse", "--verify", `origin/${base}`]).catch(() => "");
+    if (p.keepUp !== false && tip) {
+      const info = await sync.order(p, open().filter((t) => t.status === "pr"));
+      // การ์ดที่แก้ไม่สำเร็จลองใหม่เมื่อ branch หลักขยับอีก
+      const due = open().filter((t) => !t.manual && !live.has(t.id)
+        && (t.status === "pr" || (t.status === "escalated" && t.syncing && t.syncedBase !== tip)))
+        .sort((a, b) => (info.get(a.id)?.order ?? 99) - (info.get(b.id)?.order ?? 99));
+      for (const t of due) {
+        const still = () => store.findTask(t.id)?.status === t.status && !live.has(t.id);
+        updating.add(t.id);
+        try {
+          const out = await sync.update(p, t, still);
+          if (out.kind === "same" || !still()) continue;
+          // งานที่ต้องใช้ agent ทำทีละใบ ใบอื่นรอรอบถัดไป ส่วนใบที่รวมได้สะอาด push ได้เลย
+          if (out.kind === "fix" && open().some((o) => o.syncing && (o.status === "queued" || o.status === "running"))) {
+            if (await git.merging(out.ws.dir)) await git.run(out.ws.dir, ["git", "merge", "--abort"]);
+            continue;
+          }
+          if (out.kind === "fix") requestFix(store.findTask(t.id)!, out);
+          else store.updateTask(t.id, { status: "pr", ws: out.ws, syncedBase: out.base, syncing: false, reason: undefined });
+          changed();
+        } catch (e) {
+          if (!still()) continue;
+          store.updateTask(t.id, { status: "escalated", syncing: true, syncedBase: tip, reason: `ตาม ${base} ไม่สำเร็จ: ${(e as Error).message}` });
+          changed();
+        } finally {
+          updating.delete(t.id);
+        }
+      }
+    }
+    const waiting = open().filter((t) => t.status === "pr");
+    const info = await sync.order(p, waiting);
+    const before = JSON.stringify([...prs]);
+    for (const t of keyed(p)) prs.delete(t.id);
+    for (const [id, v] of info) prs.set(id, v);
+    if (JSON.stringify([...prs]) !== before) changed();
+  }
+
   let sweeping = false;
-  /** ย้ายงานที่ถูก merge แล้วไปเสร็จ */
+  /** ย้ายงานที่ถูก merge แล้วไปเสร็จ แล้วตามแก้ PR ที่เหลือ */
   async function sweep() {
     if (sweeping) return;
     sweeping = true;
-    for (const t of store.allTasks().filter((t) => (t.status === "pr" || t.status === "done") && t.place === "worktree" && !t.manual)) {
-      const project = store.project(t.projectId);
-      if (!project || live.has(t.id)) continue;
-      const state = await (opts.deps?.merged ?? git.merged)(project, t).catch(() => "open" as const);
-      // ระหว่างรอ gh ผู้ใช้อาจสั่งงานต่อไปแล้ว
-      if (state === "open" || store.findTask(t.id)?.status !== t.status) continue;
-      store.updateTask(t.id, state === "merged" ? { status: "closed", reason: undefined } : { status: "stopped", reason: "PR ถูกปิดโดยไม่ merge" });
-      changed();
+    try {
+      const waiting = (t: store.Task) => t.status === "pr" || t.status === "done" || (t.status === "escalated" && !!t.prUrl);
+      for (const t of store.allTasks().filter((t) => waiting(t) && t.place === "worktree" && !t.manual)) {
+        const project = store.project(t.projectId);
+        if (!project || live.has(t.id)) continue;
+        const state = await (opts.deps?.merged ?? git.merged)(project, t).catch(() => "open" as const);
+        // ระหว่างรอ gh ผู้ใช้อาจสั่งงานต่อไปแล้ว
+        if (state === "open" || store.findTask(t.id)?.status !== t.status) continue;
+        store.updateTask(t.id, state === "merged" ? { status: "closed", reason: undefined, syncing: false } : { status: "stopped", reason: "PR ถูกปิดโดยไม่ merge" });
+        changed();
+      }
+      for (const p of store.projects()) await keepUp(p).catch((e) => console.error(`ตาม PR ของ ${p.name} ไม่สำเร็จ: ${e.message}`));
+      tick();
+    } finally {
+      sweeping = false;
     }
-    sweeping = false;
   }
 
   const timers = [
@@ -236,12 +316,12 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     return {
     projects: projects.map((p) => {
       const mine = sessions.filter((s) => (p.git === false ? s.cwd === p.path || s.cwd.startsWith(`${p.path}/`) : store.repoRoot(s.cwd) === p.path));
-      return { ...p, autoPick: p.autoPick !== false, sessions: mine.length, busy: mine.some((s) => s.status === "busy") };
+      return { ...p, keepUp: p.keepUp !== false, autoPick: p.autoPick !== false, sessions: mine.length, busy: mine.some((s) => s.status === "busy") };
     }),
     settings: { teamSize: store.teamSize() },
     teams: teams.teams(),
     roles: teams.ROLES,
-    tasks: projects.flatMap((p) => store.tasks(p).map((t) => ({ ...t, key: store.taskKey(p, t) }))).sort(queueOrder),
+    tasks: projects.flatMap((p) => keyed(p)).map((t) => ({ ...t, pr: t.status === "pr" ? prs.get(t.id) : undefined })).sort(queueOrder),
     running: Object.fromEntries([...live].map(([id, l]) => [id, { agents: l.run.states(), questions: l.run.questions }])),
     terminals: {
       sessions: sessions.map((s) => {
@@ -402,6 +482,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     if (path === "/api/settings") {
       if ("teamSize" in body) store.saveConfig({ teamSize: store.teamSize(body.teamSize) });
       if ("autoPick" in body) store.setAutoPick(String(body.projectId), !!body.autoPick);
+      if ("keepUp" in body) store.setKeepUp(String(body.projectId), !!body.keepUp);
       tick();
       return ok();
     }

@@ -43,19 +43,29 @@ export const unsigned = (text: string) => text.split("\n")
 /** เขียนข้อความ commit ที่ยังไม่เคย push ใหม่ให้ไม่มีลายเซ็น ที่ push ไปแล้วไม่แตะ */
 async function scrub(ws: Workspace) {
   const pushed = await run(ws.dir, ["git", "rev-parse", "--verify", "-q", `origin/${ws.branch}`]).catch(() => "");
-  const range = [`${ws.from}..${ws.branch}`, ...(pushed ? [`^${pushed}`] : [])];
+  // commit ของ branch หลักที่รวมเข้ามาไม่ใช่ของงานนี้ ห้ามเขียนใหม่
+  const base = await run(ws.dir, ["git", "rev-parse", "--verify", "-q", `origin/${ws.base}`]).catch(() => "");
+  const range = [`${ws.from}..${ws.branch}`, ...[pushed, base].filter(Boolean).map((r) => `^${r}`)];
   const messages = await run(ws.dir, ["git", "log", "--format=%B", ...range]);
   if (unsigned(messages) === messages.trim()) return;
   await run(ws.dir, ["env", "FILTER_BRANCH_SQUELCH_WARNING=1", "git", "filter-branch", "-f", "--msg-filter", `grep -viE '${SIGNATURE}' || true`, "--", ...range]);
   await run(ws.dir, ["git", "update-ref", "-d", `refs/original/refs/heads/${ws.branch}`]).catch(() => {});
 }
 
+export const merging = (dir: string) => run(dir, ["git", "rev-parse", "--verify", "-q", "MERGE_HEAD"]).then(() => true, () => false);
+
 /** commit ที่ค้างใน worktree ของงาน คืน true ถ้า branch มี commit ใหม่จากจุดเริ่ม */
 export async function commit(ws: Workspace, title: string, body: string): Promise<boolean> {
   if (!ws.branch?.startsWith("stili/")) throw new Error("commit ได้เฉพาะ branch ของงาน");
-  if (await run(ws.dir, ["git", "status", "--porcelain"])) {
+  // ระหว่าง merge ต้อง commit แม้ไฟล์จะกลับมาเหมือนเดิม
+  const inMerge = await merging(ws.dir);
+  if (inMerge || (await run(ws.dir, ["git", "status", "--porcelain"]))) {
     await run(ws.dir, ["git", "add", "-A"]);
-    await run(ws.dir, ["git", "commit", "-m", unsigned(title), "-m", unsigned(body || title)]);
+    if (inMerge) {
+      const check = await run(ws.dir, ["git", "diff", "--cached", "--check"]).then(() => "", (e: Error) => e.message);
+      if (check.includes("conflict marker")) throw new Error(`ยังแก้ conflict ไม่หมด\n${check}`);
+      await run(ws.dir, ["git", "commit", "--no-edit", "--cleanup=strip"]);
+    } else await run(ws.dir, ["git", "commit", "-m", unsigned(title), "-m", unsigned(body || title)]);
   }
   await scrub(ws);
   return (await run(ws.dir, ["git", "rev-list", "--count", `${ws.from}..HEAD`])) !== "0";

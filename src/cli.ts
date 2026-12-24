@@ -74,10 +74,13 @@ export async function settle(ctx: Context, task: store.Task, last: string): Prom
   }
   try {
     const results: string[] = [];
+    let checks = task.checks;
     const ws = task.ws;
     if (ws?.branch) {
-      const checks = ((v as { checks?: unknown }).checks ?? []) as unknown[];
-      for (const command of checks.filter((c): c is string => typeof c === "string" && !!c.trim()).slice(0, 5)) {
+      const given = ((v as { checks?: unknown }).checks ?? []) as unknown[];
+      // ของรอบก่อนด้วย ตอนแก้ PR claude อาจไม่ส่งมาซ้ำ
+      checks = [...new Set([...(task.checks ?? []), ...given.filter((c): c is string => typeof c === "string" && !!c.trim())])].slice(0, 5);
+      for (const command of checks) {
         if (blockedCommand(command, { root: ws.dir, place: task.place })) continue;
         const r = await runShell(command, ws.dir, task.id);
         if (!still()) return;
@@ -88,7 +91,7 @@ export async function settle(ctx: Context, task: store.Task, last: string): Prom
         return;
       }
     }
-    const done = { summary: summary(v.summary), results, awaiting: undefined, reason: undefined };
+    const done = { syncing: false, summary: summary(v.summary), results, checks, awaiting: undefined, reason: undefined };
     let patch: Partial<store.Task> = { ...done, status: "done" };
     if (ws?.branch) {
       if (!(await git.commit(ws, v.title, v.summary))) patch.reason = "ไม่มีอะไรต้อง merge อ่านคำตอบแล้วกดปิดงาน";

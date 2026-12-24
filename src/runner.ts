@@ -170,7 +170,8 @@ export class Run {
   }
 
   protected finish(status: store.Status, patch: Partial<store.Task> = {}) {
-    this.update({ status, ...patch });
+    // ส่งงานแล้ว ถือว่าแก้ PR ให้เข้ากับ branch หลักเสร็จ
+    this.update({ status, ...patch, ...(status === "pr" || status === "done" ? { syncing: false } : {}) });
     const what = status === "pr" ? `push และเปิด PR แล้ว ${this.task.prUrl}`
       : status === "done" ? (this.task.ws?.branch ? `เสร็จ งานอยู่ใน branch ${this.task.ws.branch}` : "เสร็จ")
       : `${status} ${patch.reason ?? ""}`;
