@@ -16,6 +16,8 @@ export function sandbox() {
   process.env.STILI_HOME = join(root, "home");
   // เทสต์ต้องไม่เรียก claude จริง
   process.env.STILI_CLAUDE ??= "false";
+  // รันเทสต์ในแท็บ Arctri ได้โดยไม่ไปแตะ Arctri จริง
+  for (const k of Object.keys(process.env)) if (k.startsWith("ARCTRI_")) delete process.env[k];
   const repo = join(root, "repo"), remote = join(root, "remote.git");
   sh(root, "git", "init", "-q", "--bare", remote);
   sh(root, "git", "init", "-q", "-b", "main", repo);

@@ -172,10 +172,10 @@ test("stili work opens a real claude marked as a worker, with Arctri's settings"
   try {
     const p = Bun.spawn([process.execPath, join(import.meta.dir, "..", "bin", "stili.ts"), "work", "--model", "sonnet"], {
       cwd: repo, stdout: "pipe", stderr: "pipe",
-      env: { ...process.env, STILI_CLAUDE: fake, CLAUDE_CONFIG_DIR: "/other", ARCTRI_CLAUDE_SETTINGS: settings, ARCTRI_MCP_CONFIG: "/m.json" },
+      env: { ...process.env, STILI_CLAUDE: fake, CLAUDE_CONFIG_DIR: "/other", ARCTRI_CLAUDE_SETTINGS: settings, ARCTRI_MCP_CONFIG: "/m.json", ARCTRI_PLUGIN_DIR: root },
     });
     expect(await p.exited).toBe(0);
-    expect((await Bun.file(seen).text()).trim()).toBe(`worker=1 config=none --permission-mode acceptEdits --settings ${settings} --mcp-config=/m.json --model sonnet`);
+    expect((await Bun.file(seen).text()).trim()).toBe(`worker=1 config=none --permission-mode acceptEdits --settings ${settings} --mcp-config=/m.json --plugin-dir=${root} --model sonnet`);
   } finally {
     s.stop();
   }
