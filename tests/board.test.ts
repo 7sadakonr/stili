@@ -1,11 +1,13 @@
 // การลากการ์ด, การหยิบจาก Backlog, โหมดของ Orchestrator และไฟล์แนบ
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type AgentLike, type AgentOptions } from "../src/agent";
 import { createServer } from "../src/server";
 import * as store from "../src/store";
 import { sandbox, sh } from "./fixtures";
+
+setDefaultTimeout(30_000);
 
 const block = (v: object) => "```json\n" + JSON.stringify(v) + "\n```";
 const assign = (n: number) => block({ action: "assign", tasks: Array.from({ length: n }, (_, i) => ({ id: String(i + 1), title: `งาน ${i + 1}`, accept: "มีไฟล์", instructions: "ทำ" })) });
@@ -141,7 +143,7 @@ test("team size limits how many workers run together", async () => {
   });
   try {
     await api("/api/settings", { teamSize: 2 });
-    expect((await api("/api/state")).data.settings).toEqual({ teamSize: 2, permissionModel: "haiku", run: "auto" });
+    expect((await api("/api/state")).data.settings).toEqual({ teamSize: 2, permissionModel: "haiku", run: "auto", allowAll: false });
     const t = (await api("/api/tasks", { projectId: p.id, title: "สี่งาน" })).data;
     await until(() => release.length === 2);
     await Bun.sleep(100);

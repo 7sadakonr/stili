@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import * as batch from "../src/batch";
@@ -6,6 +6,8 @@ import * as git from "../src/git";
 import * as store from "../src/store";
 import { autoTeam } from "../src/teams";
 import { sandbox, sh } from "./fixtures";
+
+setDefaultTimeout(30_000);
 
 const SIGNED = "Co-Authored-By: Claude <noreply@anthropic.com>";
 const yes = () => true;

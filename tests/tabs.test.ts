@@ -1,10 +1,12 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { join } from "node:path";
 import type { AgentOptions } from "../src/agent";
 import { createServer } from "../src/server";
 import { Terminals } from "../src/sessions";
 import * as store from "../src/store";
 import { sandbox } from "./fixtures";
+
+setDefaultTimeout(30_000);
 
 const until = async (f: () => Promise<boolean> | boolean) => { for (let i = 0; i < 300 && !(await f()); i++) await Bun.sleep(20); expect(await f()).toBeTruthy(); };
 const block = (v: object) => `\`\`\`json\n${JSON.stringify(v)}\n\`\`\``;

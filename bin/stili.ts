@@ -142,6 +142,8 @@ async function main([cmd, ...args]: string[]) {
   } else if (tty.has(cmd, args)) {
     await tty.run(cmd!, args, await alive());
   } else if (cmd === "serve") {
+    // ความผิดพลาดของงานเดียวต้องไม่ปิดบอร์ดและงานอื่น ๆ
+    for (const event of ["uncaughtException", "unhandledRejection"] as const) process.on(event, (e) => console.error(new Date().toISOString(), event, e));
     const { createServer } = await import("../src/server");
     const info = { pid: process.pid, port: Number(flag(args, "--port") ?? process.env.STILI_PORT ?? 4777), token: store.token() };
     const s = createServer(info);

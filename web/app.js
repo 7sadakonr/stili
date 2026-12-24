@@ -34,8 +34,10 @@ function h(tag, props = {}, ...kids) {
 }
 
 function fail(message) { $("error").textContent = message; $("error").hidden = !message; }
+const OFFLINE = "ต่อ server ของ stili ไม่ได้ เปิดใหม่ด้วย stili open แล้วลองอีกครั้ง";
 async function send(path, body) {
-  const r = await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  const r = await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).catch(() => null);
+  if (!r) { fail(OFFLINE); return { ok: false, data: {}, error: OFFLINE }; }
   const data = await r.json().catch(() => ({}));
   const error = r.ok ? "" : data.error || `คำสั่งไม่สำเร็จ (${r.status})`;
   await refresh();
@@ -835,12 +837,14 @@ function renderBatch(chosen) {
   $("batch").replaceChildren(...parts);
 }
 $("permissionModel").onchange = () => post("/api/settings", { permissionModel: $("permissionModel").value });
+$("allowAll").onchange = () => post("/api/settings", { allowAll: $("allowAll").checked });
 $("teamSize").onchange = () => post("/api/settings", { teamSize: Number($("teamSize").value) });
 $("batching").onchange = () => post("/api/settings", { projectId: project, batching: $("batching").checked });
 $("keepUp").onchange = () => post("/api/settings", { projectId: project, keepUp: $("keepUp").checked });
 $("autoPick").onchange = () => post("/api/settings", { projectId: project, autoPick: $("autoPick").checked });
 
 function render() {
+  $("allowAll").checked = S.settings.allowAll === true;
   renderProjects();
   renderControls();
   renderComposer();
@@ -859,7 +863,8 @@ let pending = null;
 function schedule() { pending ??= setTimeout(() => { pending = null; render(); }, 100); }
 
 async function refresh() {
-  const r = await fetch("/api/state");
+  const r = await fetch("/api/state").catch(() => null);
+  if (!r) return fail(OFFLINE);
   if (!r.ok) return fail("สิทธิ์เข้าใช้หมดอายุ เปิดใหม่ด้วย /stili:web");
   S = await r.json();
   const waiting = Object.values(S.running).reduce((n, x) => n + x.questions.length, 0) + S.terminals.questions.length;
@@ -1290,7 +1295,9 @@ stream.addEventListener("event", (e) => {
 });
 stream.addEventListener("state", refresh);
 stream.addEventListener("question", refresh);
-stream.onopen = refresh;
+stream.onopen = () => { if ($("error").textContent === OFFLINE) fail(""); refresh(); };
+// EventSource ต่อใหม่เอง แค่บอกให้รู้ว่าตอนนี้กดอะไรไปก็ไม่ถึง
+stream.onerror = () => fail(OFFLINE);
 
 refresh().then(() => {
   const hash = location.hash.slice(1);

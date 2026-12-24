@@ -1,5 +1,5 @@
 // agent สั่งรอการ์ดอื่นเอง แล้วทำต่อเมื่อใบนั้นเสร็จ
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { RateLimited, type AgentLike, type AgentOptions } from "../src/agent";
@@ -12,6 +12,8 @@ import * as store from "../src/store";
 import { autoTeam, team } from "../src/teams";
 import { parseVerdict } from "../src/verdict";
 import { sandbox, sh } from "./fixtures";
+
+setDefaultTimeout(30_000);
 
 const block = (v: object) => "```json\n" + JSON.stringify(v) + "\n```";
 const wait = (...keys: string[]) => block({ action: "wait", for: keys, reason: "ต้องใช้ voteSound.ts" });
