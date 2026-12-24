@@ -490,7 +490,7 @@ function readable(text, members) {
       const v = JSON.parse(raw);
       const name = (to) => members.find((m) => m.id === to || m.name === to)?.name ?? to;
       if (v.action === "plan") return `☰ แผน:\n${v.stories.map((x, i) => `${i + 1}. ${x.title}`).join("\n")}`;
-      if (v.action === "assign") return `☰ แบ่งงาน:\n${v.tasks.map((x) => `→ ${x.title} (${x.model})`).join("\n")}`;
+      if (v.action === "assign") return `☰ แบ่งงาน:\n${v.tasks.map((x) => `→ ${x.title}`).join("\n")}`;
       if (v.action === "cards") return `☰ เปิดการ์ด:\n${v.cards.map((x) => `→ ${x.title}`).join("\n")}`;
       if (v.action === "needs_info") return `? ขอข้อมูลเพิ่ม:\n${v.questions.join("\n")}`;
       if (v.action === "dispatch") return v.tasks.map((x) => `→ ส่งให้ ${name(x.to)}: ${x.instructions}`).join("\n");

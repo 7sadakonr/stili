@@ -4,7 +4,7 @@ export const MODELS = ["haiku", "sonnet", "opus"] as const;
 export const MAX_STEPS_PER_ASSIGN = 8;
 export const MAX_CARDS = 12;
 export const MAX_FOUND = 3;
-export interface Assigned { id: string; title: string; accept: string; instructions: string; role: string; model: string; after: string[] }
+export interface Assigned { id: string; title: string; accept: string; instructions: string; role: string; after: string[] }
 export interface Card { id: string; title: string; body: string; priority: number; after: string[] }
 export interface Found { title: string; body: string; priority: number }
 export type Verdict =
@@ -25,7 +25,7 @@ function assigned(list: any): Assigned[] | null {
   if (!list.every((t) => filled(t?.title) && filled(t?.accept) && filled(t?.instructions))) return null;
   const out: Assigned[] = list.map((t, i) => ({
     id: String(t.id ?? i + 1), title: t.title.trim().slice(0, 120), accept: t.accept, instructions: t.instructions,
-    role: WORKER_ROLES.includes(t.role) ? t.role : "coder", model: MODELS.includes(t.model) ? t.model : "sonnet",
+    role: WORKER_ROLES.includes(t.role) ? t.role : "coder",
     after: (Array.isArray(t.after) ? t.after : []).map(String),
   }));
   return ordered(out) ? out : null;
