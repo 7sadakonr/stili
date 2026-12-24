@@ -10,6 +10,9 @@ export async function run(cwd: string, cmd: string[]): Promise<string> {
   return out.trim();
 }
 
+export const ancestor = (dir: string, a: string, b: string) =>
+  run(dir, ["git", "merge-base", "--is-ancestor", a, b]).then(() => true, () => false);
+
 export async function baseBranch(dir: string): Promise<string> {
   try {
     return (await run(dir, ["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"])).replace("origin/", "");
@@ -45,7 +48,8 @@ async function scrub(ws: Workspace) {
   const pushed = await run(ws.dir, ["git", "rev-parse", "--verify", "-q", `origin/${ws.branch}`]).catch(() => "");
   // commit ของ branch หลักที่รวมเข้ามาไม่ใช่ของงานนี้ ห้ามเขียนใหม่
   const base = await run(ws.dir, ["git", "rev-parse", "--verify", "-q", `origin/${ws.base}`]).catch(() => "");
-  const range = [`${ws.from}..${ws.branch}`, ...[pushed, base].filter(Boolean).map((r) => `^${r}`)];
+  const local = await run(ws.dir, ["git", "rev-parse", "--verify", "-q", `refs/heads/${ws.base}`]).catch(() => "");
+  const range = [`${ws.from}..${ws.branch}`, ...[pushed, base, local].filter(Boolean).map((r) => `^${r}`)];
   const messages = await run(ws.dir, ["git", "log", "--format=%B", ...range]);
   if (unsigned(messages) === messages.trim()) return;
   await run(ws.dir, ["env", "FILTER_BRANCH_SQUELCH_WARNING=1", "git", "filter-branch", "-f", "--msg-filter", `grep -viE '${SIGNATURE}' || true`, "--", ...range]);
@@ -53,6 +57,35 @@ async function scrub(ws: Workspace) {
 }
 
 export const merging = (dir: string) => run(dir, ["git", "rev-parse", "--verify", "-q", "MERGE_HEAD"]).then(() => true, () => false);
+
+/** รวม branch หลักล่าสุดเข้า worktree ของงานที่กลับมาทำต่อ ถ้ารวมไม่ได้ไม่ทิ้งอะไรค้าง และบอก agent ให้รวมเอง */
+export async function catchUp(ws: Workspace, waited: string[]): Promise<{ ws: Workspace; text: string }> {
+  const { dir, branch, base } = ws;
+  if (!branch || !base) return { ws, text: "งานนี้ทำในโฟลเดอร์จริง stili ไม่ได้รวม branch ให้" };
+  await run(dir, ["git", "fetch", "origin", base]).catch(() => {});
+  const sha = (r: string) => run(dir, ["git", "rev-parse", "--verify", "-q", `${r}^{commit}`]).catch(() => "");
+  const remote = `origin/${base}`;
+  let ref = (await sha(remote)) ? remote : base;
+  // ผู้ใช้ merge ในเครื่องแล้วยังไม่ push
+  if (ref === remote)
+    for (const b of waited) if ((await ancestor(dir, b, base)) && !(await ancestor(dir, b, remote))) ref = base;
+  const tip = await sha(ref);
+  const skip = (why: string) => ({ ws, text: `stili ยังไม่ได้รวม ${ref} เข้า branch นี้ เพราะ${why}\nถ้าโค้ดที่ต้องใช้ยังไม่มี ให้รวม ${ref} เข้ามาเองด้วย git merge ห้าม rebase, reset หรือ force-push` });
+  if (!tip) return skip(`หา ${ref} ไม่เจอ`);
+  if (await merging(dir)) return skip("มี merge ค้างอยู่ใน worktree จัดการให้จบก่อน");
+  if (await run(dir, ["git", "status", "--porcelain"])) return skip("worktree มีงานที่ยังไม่ commit");
+  try {
+    // การ์ดที่ยังไม่มีงานต้อง fast-forward ไม่อย่างนั้นจะดูเหมือนมีงานแล้วเปิด PR เปล่า
+    await run(dir, ["git", "merge", "--ff", "-m", `รวม ${base} ล่าสุดเข้า ${branch}`, tip]);
+  } catch (e) {
+    const files = await run(dir, ["git", "diff", "--name-only", "--diff-filter=U"]).catch(() => "");
+    if (await merging(dir)) await run(dir, ["git", "merge", "--abort"]);
+    return skip(files ? `ชนกันในไฟล์:\n${files}` : `merge ไม่สำเร็จ: ${(e as Error).message}`);
+  }
+  // from ห้ามถอยหลัง ไม่อย่างนั้น commit ของ branch หลักจะนับเป็นงานของการ์ด
+  const from = ws.from && (await ancestor(dir, tip, ws.from)) ? ws.from : tip;
+  return { ws: { ...ws, from }, text: `stili รวม ${ref} ล่าสุดเข้า branch นี้แล้ว` };
+}
 
 /** commit ที่ค้างใน worktree ของงาน คืน true ถ้า branch มี commit ใหม่จากจุดเริ่ม */
 export async function commit(ws: Workspace, title: string, body: string): Promise<boolean> {

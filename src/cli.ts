@@ -3,17 +3,20 @@ import { openCard, openFound } from "./cards";
 import { PLAN_FORMAT, planPath, REVIEWER, WORKER } from "./gate";
 import * as git from "./git";
 import { blockedCommand } from "./guard";
-import { extras, GOAL, INTERVIEW } from "./prompts";
+import { extras, GOAL, INTERVIEW, WAIT, WAIT_RULE } from "./prompts";
 import { runShell, type Deps } from "./runner";
 import * as store from "./store";
 import { ordered, parseVerdict, WORKER_ROLES } from "./verdict";
+import { decide, rejoin } from "./waiting";
 
 const MAX_CHECKS = 3;
 
 const ending = `เมื่อจบ ตอบโดยมีบล็อก \`\`\`json หนึ่งบล็อกท้ายคำตอบเสมอ เลือกหนึ่งอย่าง:
 {"action":"done","title":"หัวข้อ commit/PR","summary":"ทำอะไรไป และตรวจอย่างไรได้ผลอย่างไร","risk":"สิ่งที่อาจพังและวิธีย้อน","checks":["bun test"],"found":[{"title":"บั๊กหรืองานนอกขอบเขตที่เจอ","body":"รายละเอียด","priority":3}]}
 {"action":"needs_info","questions":["คำถาม"]}
+${WAIT}
 {"action":"escalate","reason":"ทำไม่ได้เพราะอะไร"}
+${WAIT_RULE}
 checks คือคำสั่ง shell จริงที่ stili จะรันซ้ำเอง (เทสต์หรือ build ของโปรเจกต์ที่จบเอง) ห้ามใส่คำอธิบาย ไม่มีให้ใส่ []`;
 
 const where = (ws: store.Workspace | undefined) => (ws?.branch
@@ -25,13 +28,14 @@ const orchestrate = (root: string) => `- คุณคือ Orchestrator: อ่
 - ก่อนอื่นเขียนแผนด้วย Write ลง ${planPath(root)} เป็น JSON ล้วน:
 ${PLAN_FORMAT}
   checks คือคำสั่งตรวจที่ stili จะรันซ้ำตอนปิดงาน ใส่เฉพาะที่โปรเจกต์นี้มีจริงหรืองานนี้จะสร้างให้มี ไม่มีใส่ [] เปลี่ยนใจให้เขียนแผนใหม่
-  role คือ ${WORKER_ROLES.join(", ")} model คือ haiku (งานง่าย), sonnet (ทั่วไป), opus (งานยาก) งานที่แก้ไฟล์เดียวกันต้องต่อคิวด้วย after
+  คุณคิดและวางแผน worker ลงมือตามแผน: อ่านโค้ดจริงและตัดสินใจเรื่องการออกแบบให้จบก่อน instructions ต้องบอกไฟล์ พฤติกรรมที่ต้องการ กรณีขอบ สิ่งที่ห้ามแตะ และวิธีตรวจ
+  role คือ ${WORKER_ROLES.join(", ")} model ใส่ "${store.config().workerModel}" ทุกงาน งานยากให้แตกเป็นขั้นที่ชัดเจน งานที่แก้ไฟล์เดียวกันต้องต่อคิวด้วย after
 - สร้าง worker หนึ่งตัวต่อหนึ่งงานย่อยด้วย Agent tool: subagent_type "${WORKER}", model ตามแผน, description "w1 <ชื่องาน>" ใส่ instructions, accept และ path เต็มของโฟลเดอร์งานในคำสั่ง พร้อมกันไม่เกิน ${store.teamSize()} ตัว worker แตกทีมย่อยเองได้ถ้างานใหญ่
-- worker เสร็จแล้วให้ตรวจด้วย subagent_type "${REVIEWER}", description "ตรวจ w1" บอก accept และ path ไม่ผ่านให้สร้าง worker w1 ใหม่แก้ตามเหตุผล ไม่ผ่าน 3 ครั้งให้ escalate
+- worker เสร็จแล้วให้ตรวจด้วย subagent_type "${REVIEWER}", model "${store.config().reviewerModel}", description "ตรวจ w1" บอก accept และ path ไม่ผ่านให้สร้าง worker w1 ใหม่แก้ตามเหตุผล ไม่ผ่าน 3 ครั้งให้ escalate
 - ปิดงานได้ต่อเมื่อทุกงานย่อยผ่านการตรวจแล้ว ห้ามใช้ agent ชนิดอื่นหรือ teammate`;
 
-const loose = () => `- คุณคือ Orchestrator: อ่านโค้ด แบ่งงาน แล้วใช้ Agent tool สร้าง subagent ทำแต่ละส่วน พร้อมกันไม่เกิน ${store.teamSize()} ตัว ตั้ง description ว่า "ลูกทีม 1: <งาน>" ห้ามให้สองตัวแก้ไฟล์เดียวกัน และบอก path เต็มของโฟลเดอร์งานในคำสั่งของทุกตัว
-- ทำครบแล้วใช้ subagent อีกตัว description "ผู้ตรวจ" ตรวจเทียบกับคำสั่งงานโดยรันและอ่านผลจริง ไม่ผ่านให้แก้`;
+const loose = () => `- คุณคือ Orchestrator: อ่านโค้ด แบ่งงาน แล้วใช้ Agent tool สร้าง subagent ทำแต่ละส่วน พร้อมกันไม่เกิน ${store.teamSize()} ตัว ตั้ง parameter model ของ Agent tool เป็น "${store.config().workerModel}" ตั้ง description ว่า "ลูกทีม 1: <งาน>" ห้ามให้สองตัวแก้ไฟล์เดียวกัน และบอก path เต็มของโฟลเดอร์งานในคำสั่งของทุกตัว
+- ทำครบแล้วใช้ subagent อีกตัว description "ผู้ตรวจ" ตั้ง parameter model เป็น "${store.config().reviewerModel}" ตรวจเทียบกับคำสั่งงานโดยรันและอ่านผลจริง ไม่ผ่านให้แก้`;
 
 /** ข้อความแรกที่ส่งเข้า terminal */
 export function brief(p: store.Project, t: store.Task): string {
@@ -86,11 +90,12 @@ export async function settle(ctx: Context, task: store.Task, last: string): Prom
     ctx.changed();
     return true;
   };
-  const stuck = (reason: string, awaiting?: "cli") => {
-    if (move({ status: "escalated", reason, awaiting })) ctx.notify(`ต้องให้คนดู: ${task.title}`);
+  const stuck = (reason: string, awaiting?: "cli", patch: Partial<store.Task> = {}) => {
+    if (move({ ...patch, status: "escalated", reason, awaiting })) ctx.notify(`ต้องให้คนดู: ${task.title}`);
   };
   const v = parseVerdict(last);
   const summary = (result: string) => ({ doing: "-", result: result || "(ไม่มีข้อความ)", failed: "-" });
+  if (v && v.action !== "wait" && task.waitErrors) move({ waitErrors: undefined });
   if (task.mode === "goal" && v?.action === "cards") {
     const ids = new Map<string, string>();
     if (!still()) return;
@@ -105,7 +110,7 @@ export async function settle(ctx: Context, task: store.Task, last: string): Prom
   }
   if (v?.action === "needs_info") return stuck(`ต้องการข้อมูลเพิ่ม (ตอบในช่องข้อความ)\n${v.questions.map((q) => `- ${q}`).join("\n")}`, "cli");
   if (v?.action === "escalate") return stuck(v.reason, "cli");
-  if (v?.action !== "done") {
+  if (v?.action !== "done" && v?.action !== "wait") {
     move({ summary: summary(last) });
     return stuck("claude จบรอบโดยยังไม่สรุปงาน ดูคำตอบล่าสุดแล้วส่งข้อความต่อ หรือคุยต่อใน terminal", "cli");
   }
@@ -121,6 +126,24 @@ export async function settle(ctx: Context, task: store.Task, last: string): Prom
     }
   }
   try {
+    if (v.action === "wait") {
+      if (!still()) return;
+      const now = store.findTask(task.id)!;
+      const d = decide(p, now, v);
+      if (d.kind === "escalate") return stuck(d.reason, "cli", d.patch);
+      // การ์ดที่รออยู่ในคิวไม่กัน session จึงรับงานอื่นได้
+      if (d.kind === "wait") { move(d.patch); return; }
+      const running = { ...d.patch, status: "running" as const, awaiting: undefined, reason: undefined };
+      if (d.kind === "retry") {
+        if (move(running)) ctx.say(sid!, again(p, now, d.text));
+        return;
+      }
+      const r = await rejoin(p, { wait: d.wait, waited: d.patch.waited }, now.ws!);
+      // รวมแล้ว from ต้องตรงกับ worktree แม้การ์ดถูกย้ายไประหว่างนั้น
+      store.updateTask(task.id, { ws: r.ws });
+      if (move(running)) ctx.say(sid!, again(p, { ...now, ws: r.ws }, r.text));
+      return;
+    }
     const results: string[] = [];
     let checks = task.checks;
     const ws = task.ws;

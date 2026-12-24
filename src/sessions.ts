@@ -69,6 +69,8 @@ export class Terminals {
   /** session ที่สั่งหยุดไว้ จนกว่าจะมีคำสั่งใหม่ */
   private halted = new Set<string>();
   private refreshing = false;
+  /** อ่านรายชื่อ session สำเร็จครบแล้วอย่างน้อยหนึ่งรอบ ก่อนหน้านั้นห้ามถือว่า session ที่ไม่เห็นปิดไปแล้ว */
+  loaded = false;
   private seq = 0;
   private last = "";
 
@@ -93,16 +95,18 @@ export class Terminals {
     try {
       const skip = this.o.exclude();
       const next: typeof this.listed = new Map();
+      let complete = true;
       const only = store.account();
       for (const configDir of only === undefined ? store.config().configDirs : [only]) {
         // อ่านไม่สำเร็จ ให้ถือรายการเดิม ไม่ใช่ถือว่าทุก session ปิดไปแล้ว
         const rows = await (this.o.list ?? claudeAgents)(configDir)
-          .catch(() => [...this.listed.values()].filter((s) => s.configDir === configDir));
+          .catch(() => { complete = false; return [...this.listed.values()].filter((s) => s.configDir === configDir); });
         for (const r of rows)
           if (r.pid && r.sessionId && !skip.has(r.sessionId) && r.cwd !== store.home()) next.set(r.sessionId, { ...r, configDir });
       }
       const gone = [...this.listed.keys()].filter((id) => !next.has(id) && !skip.has(id));
       this.listed = next;
+      this.loaded ||= complete;
       for (const id of gone) this.end(id);
       for (const [id, h] of this.hooked)
         if (h.busy && next.get(id)?.status === "idle" && Date.now() - h.since > INTERRUPTED_AFTER_MS) {
