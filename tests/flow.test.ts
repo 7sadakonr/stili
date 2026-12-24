@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { RateLimited, type AgentLike, type AgentOptions } from "../src/agent";
@@ -9,6 +9,8 @@ import * as store from "../src/store";
 import { autoTeam } from "../src/teams";
 import { parseVerdict } from "../src/verdict";
 import { sandbox, sh } from "./fixtures";
+
+setDefaultTimeout(30_000);
 
 const block = (v: object) => "```json\n" + JSON.stringify(v) + "\n```";
 const step = (id: string, extra: object = {}) => ({ id, title: `งาน ${id}`, accept: "มีไฟล์", instructions: `ทำ ${id}`, ...extra });

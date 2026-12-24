@@ -11,6 +11,8 @@ export const sh = (cwd: string, ...cmd: string[]) => {
 };
 
 /** repo ชั่วคราวพร้อม bare remote และ STILI_HOME แยก */
+// STILI_HOME ใช้ร่วมทั้งโปรเซส เทสต์ที่ timeout แล้วยังรันต่อจะไปเจอ home ของเทสต์ถัดไป
+// ไฟล์ที่ใช้ sandbox จึงต้องตั้ง setDefaultTimeout(30_000)
 export function sandbox() {
   const root = mkdtempSync(join(tmpdir(), "stili-"));
   process.env.STILI_HOME = join(root, "home");

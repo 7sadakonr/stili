@@ -1,9 +1,11 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { join } from "node:path";
 import { childEnv, type AgentOptions } from "../src/agent";
 import { createServer } from "../src/server";
 import * as store from "../src/store";
 import { sandbox, sh } from "./fixtures";
+
+setDefaultTimeout(30_000);
 
 function start(opts: Partial<Parameters<typeof createServer>[0]> = {}) {
   const s = createServer({ port: 0, token: "secret", list: async () => [], ...opts });
