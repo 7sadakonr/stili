@@ -1,7 +1,7 @@
 // ดูแล PR ที่เปิดค้าง: เมื่อ main ขยับ รวมเข้า branch ของการ์ด ตรวจ แล้ว push และบอกว่า PR ไหนชนกัน
 import * as git from "./git";
 import { blockedCommand } from "./guard";
-import { runShell } from "./runner";
+import { runShell } from "./shell";
 import type { Project, Task, Workspace } from "./store";
 
 export interface PrInfo { order: number; clash: { key: string; files: string[] }[] }

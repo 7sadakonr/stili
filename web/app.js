@@ -7,12 +7,11 @@ const COLUMNS = [
   { id: "review", name: "รอรีวิว" },
 ];
 
-let S = { settings: {}, projects: [], teams: [], roles: [], tasks: [], running: {}, terminals: { sessions: [], questions: [] } };
+let S = { settings: {}, projects: [], tasks: [], terminals: { sessions: [] } };
 /** โปรเจกต์ที่เลือก "" คือทั้งหมด */
 let project = localStorage.getItem("stili.project") ?? "";
 let selected = null;
 let showDone = false;
-let draft = null, confirmDelete = false;
 
 // สร้าง element ด้วย textContent เท่านั้น ข้อความจาก agent ไม่ถูกตีความเป็น HTML
 function h(tag, props = {}, ...kids) {
@@ -45,17 +44,16 @@ async function post(path, body) {
 const link = (url, label) => (url?.startsWith("https://") ? h("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, label) : null);
 const projectName = (id) => S.projects.find((p) => p.id === id)?.name ?? "";
 const prOf = (t) => t.prUrl ?? t.batchPr;
-const asking = (t) => (t.status !== "running" ? 0
-  : t.session ? S.terminals.questions.filter((q) => q.sessionId === t.session).length : S.running[t.id]?.questions.length ?? 0);
-const columnOf = (t) => (t.status === "backlog" || t.status === "queued" ? "todo" : t.status === "running" && !asking(t) ? "doing" : "review");
-const stuck = (t) => t.status === "escalated" || t.status === "stopped" || asking(t) > 0;
+const columnOf = (t) => (t.status === "backlog" || t.status === "queued" ? "todo" : t.status === "running" ? "doing" : "review");
+const stuck = (t) => t.status === "escalated" || t.status === "stopped";
+const noClaude = (t) => !S.terminals.sessions.some((s) => s.projectId === t.projectId);
 
 /** บรรทัดเดียวบอกว่าการ์ดนี้เป็นอย่างไร */
 function note(t) {
-  if (asking(t)) return "ถามอยู่ ตอบด้วย stili asks";
   if (stuck(t)) return t.reason?.split("\n")[0] ?? PHASE[t.status];
-  if (t.status === "running") return S.running[t.id]?.now ?? (t.session ? "ทำใน terminal" : "กำลังเริ่ม");
+  if (t.status === "running") return "ทำใน terminal";
   if (t.status === "queued" && t.waitUntil) return `รอโควตาถึง ${new Date(t.waitUntil).toLocaleTimeString("th-TH", { hour: "2-digit", minute: "2-digit" })}`;
+  if (t.status === "queued" && noClaude(t)) return "รอเปิด claude ในโปรเจกต์นี้";
   if (t.status === "done") return t.reason ?? (t.handoff && !t.manual ? "กำลังรวมเข้า PR" : t.ws?.branch ?? "ตรวจแล้วกดปิด");
   if (t.status === "pr") return prOf(t) ? "" : "กำลังเปิด PR";
   return "";
@@ -101,6 +99,7 @@ function renderTop() {
     const bad = p.batch.error ? h("span", { className: "bad" }, `${p.name}: เปิด PR ไม่ได้ จะลองใหม่เอง · ${p.batch.error.split("\n")[0]}`) : null;
     return [open, bad].filter(Boolean);
   });
+  if (S.lowDisk !== undefined) rounds.unshift(h("span", { className: "bad" }, `พื้นที่เหลือ ${S.lowDisk} GB จึงยังไม่เริ่มการ์ดใหม่`));
   $("batch").hidden = !rounds.length;
   $("batch").replaceChildren(...rounds);
 }
@@ -176,83 +175,7 @@ $("say").onsubmit = async (e) => {
   if (await post("/api/say", { taskId: selected, text: $("msg").value })) $("msg").value = "";
 };
 $("closePanel").onclick = () => open(selected);
-document.addEventListener("keydown", (e) => { if (e.key === "Escape" && selected && !$("teamDialog").open) open(selected); });
-
-/* ---------- ทีมที่บันทึกไว้ ใช้ผ่าน /stili:run ---------- */
-
-function memberFields(m, i) {
-  const bind = (key, el, event = "oninput", read = (x) => x.value) => { el[event] = () => (m[key] = read(el)); return el; };
-  const model = bind("model", h("input", { value: m.model, required: true }));
-  model.setAttribute("list", "models");
-  return h("fieldset", {},
-    h("legend", {}, `สมาชิก ${i + 1}`),
-    h("div", { className: "cols" },
-      h("label", {}, "ชื่อ", bind("name", h("input", { value: m.name, required: true }))),
-      h("label", {}, "model", model)),
-    h("label", {}, "หน้าที่", bind("prompt", h("textarea", { value: m.prompt, rows: 3 }))),
-    h("div", { className: "row" },
-      h("label", { className: "inline" }, bind("canEdit", h("input", { type: "checkbox", checked: m.canEdit }), "onchange", (x) => x.checked), "แก้ไฟล์ได้"),
-      h("label", { className: "inline" }, bind("reviewer", h("input", { type: "checkbox", checked: !!m.reviewer }), "onchange", (x) => x.checked), "ผู้ตรวจ"),
-      h("label", { className: "inline" }, h("input", { type: "radio", name: "lead", checked: m.lead, onchange: () => draft.members.forEach((x) => (x.lead = x === m)) }), "หัวหน้า"),
-      h("span", { className: "sp" }),
-      h("button", { type: "button", onclick: () => { draft.members = draft.members.filter((x) => x !== m); if (m.lead && draft.members[0]) draft.members[0].lead = true; renderDraft(); } }, "ลบสมาชิก")));
-}
-
-function renderDraft() {
-  $("teamName").value = draft.name;
-  $("teamRounds").value = draft.maxRounds;
-  $("teamMinutes").value = draft.maxMinutes;
-  $("teamAllow").checked = draft.allowAll !== false;
-  $("teamVerify").checked = !!draft.verify;
-  $("teamMembers").replaceChildren(...draft.members.map(memberFields));
-  options([["", "+ สมาชิกจากบทบาท"], ...S.roles.map((r) => [r.name, `${r.name} (${r.model})`])], "")($("addRole"));
-  $("teamDelete").hidden = !draft.id;
-  $("teamDelete").textContent = "ลบทีม";
-  confirmDelete = false;
-}
-
-function pickTeam(id) {
-  const found = S.teams.find((t) => t.id === id);
-  draft = found ? structuredClone(found) : { name: "", finish: "pr", maxRounds: 3, maxMinutes: 30, allowAll: true, verify: false, members: [{ name: "Agent", model: "sonnet", prompt: "", canEdit: true, lead: true }] };
-  options([...S.teams.map((t) => [t.id, t.name]), ["", "+ ทีมใหม่"]], found?.id ?? "")($("teamPick"));
-  $("teamError").textContent = "";
-  renderDraft();
-}
-
-$("manage").onclick = () => { pickTeam(S.teams[0]?.id); $("teamDialog").showModal(); };
-$("teamPick").onchange = () => pickTeam($("teamPick").value);
-$("teamClose").onclick = () => $("teamDialog").close();
-for (const [id, key] of [["teamName", "name"], ["teamRounds", "maxRounds"], ["teamMinutes", "maxMinutes"]])
-  $(id).onchange = () => (draft[key] = $(id).value);
-$("addMember").onclick = () => {
-  draft.members.push({ name: `สมาชิก ${draft.members.length + 1}`, model: "sonnet", prompt: "", canEdit: false, lead: !draft.members.length });
-  renderDraft();
-};
-$("teamAllow").onchange = () => (draft.allowAll = $("teamAllow").checked);
-$("teamVerify").onchange = () => (draft.verify = $("teamVerify").checked);
-$("addRole").onchange = () => {
-  const role = S.roles.find((r) => r.name === $("addRole").value);
-  if (!role) return;
-  let name = role.name;
-  for (let n = 2; draft.members.some((m) => m.name === name); n++) name = `${role.name} ${n}`;
-  draft.members.push({ ...role, name, lead: !draft.members.length });
-  renderDraft();
-};
-$("teamForm").onsubmit = async (e) => {
-  e.preventDefault();
-  const r = await send("/api/teams", draft);
-  if (r.ok) pickTeam(r.data.id);
-  $("teamError").textContent = r.error || "บันทึกแล้ว";
-  $("teamError").className = r.ok ? "ok" : "bad";
-};
-$("teamDelete").onclick = async () => {
-  if (!confirmDelete) { confirmDelete = true; $("teamDelete").textContent = "กดอีกครั้งเพื่อลบ"; return; }
-  const r = await send("/api/teams/delete", { id: draft.id });
-  if (r.ok) pickTeam(S.teams[0]?.id);
-  $("teamError").textContent = r.error;
-  $("teamError").className = "bad";
-};
-
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && selected) open(selected); });
 
 function render() {
   renderTop();
@@ -272,11 +195,8 @@ async function refresh() {
   render();
 }
 
-// เวลาที่ใช้และคำสั่งที่รันอยู่เปลี่ยนโดยไม่มี event สถานะ
-setInterval(() => { if (Object.keys(S.running).length && !document.hidden) refresh(); }, 3000);
 const stream = new EventSource("/api/stream");
 stream.addEventListener("state", refresh);
-stream.addEventListener("question", refresh);
 stream.onopen = () => { if ($("error").textContent === OFFLINE) fail(""); refresh(); };
 // EventSource ต่อใหม่เอง แค่บอกให้รู้ว่าตอนนี้กดอะไรไปก็ไม่ถึง
 stream.onerror = () => fail(OFFLINE);

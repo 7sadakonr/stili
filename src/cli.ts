@@ -7,7 +7,7 @@ import * as git from "./git";
 import { blockedCommand } from "./guard";
 import { goalBrief, judge, looping, unplanned } from "./loop";
 import { extras, INTERVIEW, WAIT, WAIT_RULE } from "./prompts";
-import { runShell, type Deps } from "./runner";
+import { runShell, type Deps } from "./shell";
 import * as store from "./store";
 import { parseReview, parseVerdict, WORKER_ROLES } from "./verdict";
 import { decide, rejoin } from "./waiting";
@@ -59,7 +59,7 @@ ${t.body}${extras(t)}
 
 # วิธีทำ
 - ${where(t.ws)}
-- อย่าใช้ arctri spawn/worktree/merge ในงานนี้ stili เปิด worktree และรวมงานให้เอง
+- สร้าง subagent แบบ background (run_in_background: true) เสมอ แล้วรอรายงาน ผู้ใช้คุยกับแชตนี้และสั่งจากบอร์ดได้ระหว่างนั้น
 ${t.orchestrated && !t.syncing ? orchestrate(t.ws?.dir ?? p.path) + (looping(t) ? reach(p, t) : "") : loose()}${t.interview ? `\n- ${INTERVIEW}` : ""}
 - เรื่องที่เดาได้ให้เดาแล้วบอกใน summary
 

@@ -1,18 +1,15 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, statfsSync } from "node:fs";
 import { join } from "node:path";
-import * as arctri from "./arctri";
 import * as cli from "./cli";
-import { Flow } from "./flow";
 import * as batch from "./batch";
 import * as git from "./git";
 import { exhausted } from "./loop";
 import { gate, REVIEWER, stepOf, WORKER, type Job } from "./gate";
 import { assess, what } from "./permission";
-import { CONTINUE, Run, SHUTDOWN, type Deps } from "./runner";
+import { CONTINUE, type Deps } from "./shell";
 import { Terminals, type Sub } from "./sessions";
 import * as store from "./store";
 import * as sync from "./sync";
-import { summarize } from "./summarizer";
 import * as teams from "./teams";
 import { parseReview } from "./verdict";
 import { rejoin } from "./waiting";
@@ -20,44 +17,25 @@ import { rejoin } from "./waiting";
 const WEB = join(import.meta.dir, "..", "web");
 const FILES: Record<string, string> = { "/": "index.html", "/app.js": "app.js", "/style.css": "style.css" };
 
-interface Live { run: Run; fresh: any[]; history: any[]; summarizing: boolean; finished: Promise<void> }
-
 const MAX_RETRIES = 2;
 const RETRY = `ไม่มีคนเฝ้าอยู่ ห้ามถามกลับและห้ามรอใคร ให้ทำงานนี้ต่อจนจบ
 - เรื่องที่ไม่ชัด เลือกทางที่ปลอดภัยและย้อนง่าย
 - ถ้าวิธีเดิมไม่ผ่าน เปลี่ยนวิธี อย่าทำซ้ำแบบเดิม
 - สรุปงานต้องมีหัวข้อ "ตัดสินใจเอง" บอกว่าเลือกอะไรแทนผู้ใช้และเพราะอะไร`;
 
-export function createServer(opts: { port: number; token: string; deps?: Partial<Deps>; list?: ConstructorParameters<typeof Terminals>[0]["list"]; wakeHoldMs?: number; pickDelayMs?: number; sweepMs?: number; graceMs?: number; openMs?: number; greetMs?: number }) {
-  const live = new Map<string, Live>();
+export function createServer(opts: { port: number; token: string; deps?: Partial<Deps>; list?: ConstructorParameters<typeof Terminals>[0]["list"]; wakeHoldMs?: number; pickDelayMs?: number; sweepMs?: number; graceMs?: number; idleMs?: number }) {
   const clients = new Set<ReadableStreamDefaultController>();
 
-  const emit = (type: string, data: any) => {
-    const msg = `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
-    for (const c of clients) try { c.enqueue(msg); } catch { clients.delete(c); }
+  const changed = () => {
+    for (const c of clients) try { c.enqueue("event: state\ndata: {}\n\n"); } catch { clients.delete(c); }
   };
-  const changed = () => emit("state", {});
 
   const notify = (text: string) => {
     if (process.platform !== "darwin" || opts.deps) return;
     Bun.spawn(["osascript", "-e", "on run a", "-e", 'display notification (item 1 of a) with title "stili"', "-e", "end run", text]);
   };
 
-  async function refreshSummary(l: Live) {
-    if (l.summarizing || opts.deps || !l.fresh.length) return;
-    l.summarizing = true;
-    l.fresh = [];
-    const s = await summarize(l.run.task.title, l.history).catch(() => null);
-    l.summarizing = false;
-    if (s) { Object.assign(l.run.task, store.updateTask(l.run.task.id, { summary: s })); changed(); }
-  }
-
-  /** แท็บ Arctri ที่ stili เปิดเอง id → เวลาที่เปิด */
-  const opened = new Map(store.openedTabs().map((x) => [x.id, x.at]));
-
   const terminals: Terminals = new Terminals({
-    spawned: (id) => opened.get(id),
-    greetMs: opts.greetMs,
     // claude ที่เปิดอยู่ก่อนติดตั้งไม่มี hook จึงเพิ่มโปรเจกต์จากรายการ session ด้วย
     changed: () => {
       for (const s of terminals.view()) try { if (s.cwd) store.addRepo(s.cwd); } catch {}
@@ -65,7 +43,8 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     },
     list: opts.list,
     exclude: () => new Set(store.allTasks().flatMap((t) => Object.values(t.sessions ?? {}))),
-    stopped: (sid, last, pending) => {
+    holding: (sid) => cliTasks(sid, "running").some((t) => !t.adopted),
+    stopped: (sid, last, pending, typed) => {
       // subagent ยังทำอยู่ claude จะตอบอีกรอบเมื่อครบ
       if (pending) return;
       const running = cliTasks(sid, "running");
@@ -75,14 +54,11 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       const mine = running.length ? running : cliTasks(sid, "escalated").filter((t) => t.awaiting === "cli").slice(-1);
       for (const t of mine) {
         if (settling.has(t.id)) continue;
-        if (!running.length && !/```json/.test(last)) continue;
+        // คุยเรื่องอื่นในแชตที่ถือการ์ดอยู่ คำตอบนั้นไม่ใช่ผลของการ์ด
+        if ((!running.length || typed) && !/```json/.test(last)) continue;
         settling.add(t.id);
-        const tab = terminals.arctri(sid);
-        // มีแท็บ Arctri ให้รายงานบนแท็บแทน เก็บข้อความไว้เผื่อรายงานไม่ได้
-        const held: string[] = [];
-        cli.settle({ deps: opts.deps ?? {}, changed, judged, notify: tab ? (text) => held.push(text) : notify, say: (id, text) => terminals.say(id, text) }, t, last)
-          .finally(() => settling.delete(t.id))
-          .then(async () => { if (tab && !(await reportSettled(tab, t.id))) held.forEach(notify); });
+        cli.settle({ deps: opts.deps ?? {}, changed, judged, notify, say: (id, text) => terminals.say(id, text) }, t, last)
+          .finally(() => settling.delete(t.id));
       }
     },
     subagents: (sid, list) => {
@@ -114,8 +90,8 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       const ctx = { root: job.root, canEdit: true, place: job.task.place };
       const r = await assess({ tool, input: input.tool_input, ctx, title: job.task.title, agent: name }, opts.deps?.judge);
       const record = { agent: name, tool, what: what(tool, input.tool_input), reason: r.reason };
-      if (r.behavior !== "ask") permit(job.task.id, { ...record, behavior: r.behavior, by: r.by });
-      return { ...r, answered: (allow) => permit(job.task.id, { ...record, behavior: allow ? "allow" : "deny", by: "you" }) };
+      permit(job.task.id, { ...record, behavior: r.behavior, by: r.by });
+      return r;
     },
     prompted: (sid, text, cwd) => {
       const goal = /^\s*\/stili:goal\s+([\s\S]+)/.exec(text)?.[1]?.trim();
@@ -142,17 +118,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     },
     ended: (sid) => {
       for (const t of cliTasks(sid, "running").filter((t) => t.adopted)) finishAdopted(t, "", GONE);
-      for (const t of [...cliTasks(sid, "running"), ...cliTasks(sid, "queued")]) {
-        if (t.status === "queued" && t.wait) {
-          store.updateTask(t.id, background(t));
-          changed();
-          continue;
-        }
-        // ยังไม่ได้เริ่มและ stili เป็นคนเลือก terminal ให้ รอคิวต่อแล้วเลือกใหม่
-        store.updateTask(t.id, t.status === "queued" && t.routed ? unassigned(t)
-          : { status: "stopped", reason: "claude ใน terminal ถูกปิดก่อนงานเสร็จ", followup: undefined, ...(t.routed ? unassigned(t) : {}) });
-        changed();
-      }
+      for (const t of [...cliTasks(sid, "running"), ...cliTasks(sid, "queued")]) release(t);
     },
   });
   /** ผู้ตรวจเป้าหมายตัวล่าสุด ต้องเริ่มหลัง worker ทุกตัวจบ ไม่อย่างนั้นผลใช้ไม่ได้ */
@@ -164,16 +130,6 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     return last ? { agent: last.id, report: last.report ?? "" } : null;
   }
   const settling = new Set<string>();
-  /** สถานะการ์ดหลังจบรอบ งานที่ยังทำต่อหรือกลับเข้าคิวไม่ต้องรายงาน คืน false เมื่อส่งไม่ได้ */
-  async function reportSettled(tab: arctri.Tab, taskId: string): Promise<boolean> {
-    const t = store.findTask(taskId);
-    const p = t && store.project(t.projectId);
-    if (!t || !p) return true;
-    const key = store.taskKey(p, t);
-    if (t.status === "escalated") return arctri.report(tab, "blocked", `${key} ${t.reason?.split("\n")[0] ?? t.title}`);
-    if (["done", "pr", "closed"].includes(t.status)) return arctri.report(tab, "done", `${key} ${t.title}`);
-    return true;
-  }
   const GONE = "terminal ถูกปิดก่อนจบรอบ";
 
   /** การ์ดของงานที่พิมพ์ใน terminal ที่ยังไม่ปิด คำสั่งต่อของ session เดิมต่อท้ายใบนี้ */
@@ -196,7 +152,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
   }
   const stepsOf = (list: Sub[], old: store.Step[] = []): store.Step[] => [
     ...old.filter((s) => !list.some((a) => a.id === s.id)),
-    ...list.map((a) => ({ id: a.id, title: a.title, accept: "", instructions: "", after: [], status: a.status, attempts: 0, isolated: false, report: a.report })),
+    ...list.map((a) => ({ id: a.id, title: a.title, accept: "", instructions: "", after: [], status: a.status === "stopped" ? "failed" as const : a.status, attempts: 0, isolated: false, report: a.report })),
   ];
   /** งานจากบอร์ดที่ session นี้กำลังทำ งานที่ผู้ใช้พิมพ์เองไม่นับ */
   function boardJob(sid: string): Job | undefined {
@@ -243,9 +199,10 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       next.report = worker.report ?? step.report;
     }
     next.attempts = reviews.filter((r) => r.status === "done" && !parseReview(r.report ?? "")?.pass).length;
+    if (worker?.status === "stopped") return { ...next, status: "todo", note: "ถูกหยุด" };
     if (worker?.status === "doing") return { ...next, status: "doing", note: worker.activity === "รอทีมย่อย" ? worker.activity : undefined };
     // ผลตรวจก่อน worker รอบล่าสุดใช้ไม่ได้แล้ว
-    if (!last || (worker && last.seq < worker.seq)) return { ...next, status: "doing", note: "รอตรวจ" };
+    if (!last || last.status === "stopped" || (worker && last.seq < worker.seq)) return { ...next, status: "doing", note: "รอตรวจ" };
     if (last.status === "doing") return { ...next, status: "doing", note: "กำลังตรวจ" };
     const verdict = parseReview(last.report ?? "");
     return verdict?.pass ? { ...next, status: "done" } : { ...next, status: "failed", note: verdict?.reason || "ผู้ตรวจไม่ได้ให้ผล" };
@@ -262,19 +219,19 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     }
   }
 
-  /** ปล่อยงานที่ stili เลือก terminal ให้ เพื่อให้เลือกใหม่ได้ */
-  const unassigned = (t: store.Task): Partial<store.Task> => ({
+  /** ปลดการ์ดออกจาก terminal เพื่อให้เลือกใหม่ worktree และงานที่ทำไว้อยู่ครบ */
+  const unbound = (t: store.Task, text = t.followup?.text): Partial<store.Task> => ({
     session: undefined, routed: false, steps: undefined,
-    followup: t.followup && { member: t.team.members.find((m) => m.lead)!.id, text: t.followup.text },
+    followup: text ? { member: "advisor", text } : undefined,
   });
 
-  /** งานของ terminal ที่ปิดไปแล้วให้ทีมเบื้องหลังทำต่อใน worktree เดิม */
-  function background(t: store.Task, text = t.followup?.text): Partial<store.Task> {
-    const team = t.auto ? t.team : teams.autoTeam();
-    return {
-      session: undefined, routed: false, steps: undefined, auto: true, team,
-      followup: text ? { member: team.members.find((m) => m.lead)!.id, text } : undefined,
-    };
+  /** claude ที่ถือการ์ดปิดไปแล้ว กลับเข้าคิวรอตัวถัดไป */
+  function release(t: store.Task) {
+    store.updateTask(t.id, {
+      ...unbound(t, t.followup?.text ?? (t.status === "running" ? CONTINUE : undefined)),
+      status: "queued", reason: undefined, awaiting: undefined,
+    });
+    changed();
   }
 
   const cliTasks = (sid: string, status: store.Status) => store.allTasks().filter((t) => t.session === sid && t.status === status);
@@ -292,7 +249,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       return now?.status === "queued" && now.session === sid ? now : undefined;
     };
     try {
-      let ws = t.ws ?? await prepare(p, t);
+      let ws = await prepare(p, t);
       let now = mine();
       if (!now) return;
       let text = now.followup?.text;
@@ -314,10 +271,8 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       const started = !!t.ws || !!now.summary;
       const message = text && same ? cli.again(p, now, text) : !same && started ? cli.resume(p, now, text === CONTINUE ? "" : text ?? "") : cli.brief(p, now);
       if (terminals.push(sid, message)) {
-        store.updateTask(t.id, { orchestrated: now.orchestrated, seenBy: sid, status: "running", ws, round: 0, goalAsked: undefined, reason: undefined, followup: undefined, startNow: false, manual: false, awaiting: undefined, wait: undefined, ...(text && same ? {} : { steps: undefined }) });
+        store.updateTask(t.id, { orchestrated: now.orchestrated, seenBy: sid, status: "running", ws, round: 0, stalls: undefined, goalAsked: undefined, reason: undefined, followup: undefined, startNow: false, manual: false, awaiting: undefined, wait: undefined, ...(text && same ? {} : { steps: undefined }) });
         changed();
-        const tab = terminals.arctri(sid);
-        if (tab && !now.adopted) void arctri.report(tab, "working", `${store.taskKey(p, now)} ${now.title} · ${ws.branch ?? "โฟลเดอร์จริง"}`);
       }
     } catch (e) {
       if (!mine()) return;
@@ -328,106 +283,40 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     }
   }
 
-  const tabs = () => store.config().run === "tabs";
   const startedAt = Date.now();
-  /** แท็บที่เปิดค้างอยู่ใช้เวลาครู่หนึ่งกว่าจะรายงานตัวกับ server ที่เพิ่งเปิด */
+  /** terminal ที่เปิดค้างอยู่ใช้เวลาครู่หนึ่งกว่าจะรายงานตัวกับ server ที่เพิ่งเปิด */
   const warmingUp = () => Date.now() - startedAt < (opts.graceMs ?? 15_000);
-  const sessionsOf = (p: store.Project) => terminals.view().filter((s) => s.cwd && (store.repoRoot(s.cwd) ?? s.cwd) === p.path);
-  const hasWorker = (p: store.Project) => sessionsOf(p).some((s) => s.worker);
-  /** งานที่ต้องรอแท็บคนงาน: มีแท็บของโปรเจกต์นี้อยู่แต่ยังไม่ว่าง ไม่มีแท็บเลยจึงทำเบื้องหลัง */
-  const forTabs = (t: store.Task) => tabs() && !!t.auto && !t.background && (warmingUp() || hasWorker(store.project(t.projectId)!));
 
-  /** โปรเจกต์ที่กำลังเปิดแท็บคนงาน และโปรเจกต์ที่เพิ่งเปิดไม่สำเร็จ (เวลาที่ลองใหม่ได้) */
-  const opening = new Map<string, { at: number; id?: string }>();
-  const openFailed = new Map<string, number>();
-  let shutdown = false;
-  function failOpening(p: store.Project, reason: string) {
-    opening.delete(p.id);
-    openFailed.set(p.id, Date.now() + 5 * 60_000);
-    console.error(`เปิดแท็บคนงานของ ${p.name} ใน Arctri ไม่สำเร็จ: ${reason}`);
-  }
-
-  /** เปิดแท็บคนงานใน Arctri เมื่อไม่พอ คืน true ถ้าการ์ดต้องรอแท็บที่กำลังเปิด */
-  function openingTab(t: store.Task): boolean {
-    if (!tabs() || !t.auto || t.background || warmingUp()) return false;
-    const max = store.config().arctriTabs;
-    if (!(max > 0)) return false;
-    const p = store.project(t.projectId)!;
-    if (t.place === "folder" && store.tasks(p).some((o) => o.status === "running" && o.place === "folder" && !o.adopted)) return false;
-    const sessions = sessionsOf(p);
-    const workers = sessions.filter((s) => s.worker);
-    const pending = opening.get(p.id);
-    if (pending) {
-      if (pending.id && workers.some((s) => terminals.arctri(s.sessionId)?.session === pending.id)) opening.delete(p.id);
-      else if (Date.now() - pending.at < (opts.openMs ?? 90_000)) return true;
-      else failOpening(p, "แท็บใหม่ไม่มารายงานตัว");
-      return false;
-    }
-    if ((openFailed.get(p.id) ?? 0) > Date.now() || workers.length >= max) return false;
-    // ตัวที่กำลังทักทายหรือรอตัวรอต่อกลับมา กำลังจะว่าง ไม่ต้องเปิดเพิ่ม
-    if (workers.some((s) => s.accepts && (terminals.greeting(s.sessionId)
-      || !(s.working || delivering.has(s.sessionId) || cliTasks(s.sessionId, "running").length)))) return false;
-    const callers = sessions.flatMap((s) => {
-      const tab = terminals.arctri(s.sessionId);
-      return tab && !opened.has(tab.session) ? [tab] : [];
-    });
-    if (!callers.length) return false;
-    const state: { at: number; id?: string } = { at: Date.now() };
-    opening.set(p.id, state);
-    arctri.open(callers, p.path).then((id) => {
-      if (shutdown) return;
-      store.addOpenedTab(id);
-      opened.set(id, Date.now());
-      state.id = id;
-    }).catch((e) => { if (!shutdown && opening.get(p.id) === state) failOpening(p, e.message); });
-    return true;
-  }
-
-  /** งานของทีม AI ไปให้ claude ใน terminal ที่ว่าง แบบ tabs ไปเฉพาะแท็บคนงาน แบบอื่นรับเฉพาะงานใหม่ */
+  /** การ์ดไปให้ claude ที่เปิดอยู่ในโปรเจกต์ซึ่งว่างมาครู่หนึ่งแล้ว ไม่แทรกตอนผู้ใช้กำลังคุย */
   function route(t: store.Task): string | undefined {
-    if (!t.auto || t.background) return;
-    if (!tabs() && (t.interview || t.place !== "worktree" || t.wait || t.followup || Object.keys(t.sessions).length || t.steps?.length)) return;
     const p = store.project(t.projectId)!;
     // โฟลเดอร์จริงแก้ได้ทีละงาน
     if (t.place === "folder" && store.tasks(p).some((o) => o.status === "running" && o.place === "folder" && !o.adopted)) return;
-    return terminals.view().filter((s) => s.kind === "interactive" && s.cwd && (store.repoRoot(s.cwd) ?? s.cwd) === p.path && s.accepts && terminals.ready(s.sessionId)
-      && (!tabs() || s.worker) && !delivering.has(s.sessionId) && !cliTasks(s.sessionId, "running").length)
-      .sort((a, b) => Number(b.worker) - Number(a.worker))[0]?.sessionId;
+    return terminals.view().filter((s) => s.kind === "interactive" && s.cwd && (store.repoRoot(s.cwd) ?? s.cwd) === p.path && terminals.ready(s.sessionId)
+      && (t.startNow || terminals.idleFor(s.sessionId) >= (opts.idleMs ?? 30_000)) && !delivering.has(s.sessionId) && !cliTasks(s.sessionId, "running").length)
+      .sort((a, b) => terminals.idleFor(b.sessionId) - terminals.idleFor(a.sessionId))[0]?.sessionId;
+  }
+
+  /** พื้นที่ว่าง (GB) เมื่อต่ำกว่าที่ตั้งไว้ คืน undefined เมื่อยังพอ */
+  function lowDisk(): number | undefined {
+    const min = store.config().minFreeGb;
+    if (!(min > 0)) return;
+    try {
+      const s = statfsSync(existsSync(store.home()) ? store.home() : ".");
+      const free = (s.bavail * s.bsize) / 1e9;
+      return free < min ? Math.round(free * 10) / 10 : undefined;
+    } catch { return; }
   }
 
   const keyed = (p: store.Project) => store.tasks(p).map((t) => ({ ...t, key: store.taskKey(p, t) }));
 
-  /** เตรียม worktree และบอกงานนี้ว่าการ์ดอื่นแก้อะไรอยู่ */
+  /** เตรียม worktree (การ์ดที่มีแล้วใช้ของเดิม) และบอกงานนี้ว่าการ์ดอื่นแก้อะไรอยู่ */
   async function prepare(p: store.Project, t: store.Task) {
-    const ws = await (opts.deps?.prepare ?? git.prepare)(p, t);
+    const ws = t.ws ?? await (opts.deps?.prepare ?? git.prepare)(p, t);
     const nearby = await sync.nearby(t, keyed(p).filter((o) => o.status === "running" || o.status === "pr"));
     t.nearby = nearby;
     store.updateTask(t.id, { nearby });
     return ws;
-  }
-
-  function start(task: store.Task, project: store.Project) {
-    const l: Live = { fresh: [], history: [], summarizing: false } as any;
-    l.run = new (task.auto ? Flow : Run)(task, project, {
-      ...opts.deps,
-      prepare,
-      emit: (type, data: any) => {
-        if (type === "event") { l.fresh.push(data); l.history = [...l.history, data].slice(-60); }
-        emit(type, data);
-        if (type === "question") notify(`รอคุณตอบ: ${data.task}`);
-      },
-    });
-    live.set(task.id, l);
-    Object.assign(task, store.updateTask(task.id, { startNow: false, manual: false, awaiting: undefined }));
-    l.finished = l.run.start().finally(() => {
-      if (l.run.task.status === "escalated") notify(`ต้องให้คนดู: ${task.title}`);
-      else if (["done", "pr"].includes(l.run.task.status)) notify(`เสร็จแล้ว: ${task.title}`);
-      // เอาออกก่อนสรุป ข้อความที่ส่งตอนนี้ต้องเปิดรอบใหม่ ไม่ใช่ไปถึง agent ที่ปิดแล้ว
-      live.delete(task.id);
-      changed();
-    });
-    l.finished.then(() => refreshSummary(l));
-    changed();
   }
 
   /** ความสำคัญก่อน แล้วตามลำดับในคอลัมน์ */
@@ -456,14 +345,13 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
   function retry() {
     if (!store.config().unattended) return;
     for (const t of store.allTasks()) {
-      if (t.status !== "escalated" || t.adopted || t.manual || live.has(t.id) || updating.has(t.id) || settling.has(t.id)) continue;
+      if (t.status !== "escalated" || t.adopted || t.manual || updating.has(t.id) || settling.has(t.id)) continue;
       if ((t.retries ?? 0) >= MAX_RETRIES || exhausted(t)) continue;
       const reason = (t.reason ?? "ไม่ทราบสาเหตุ").replace(/\s+/g, " ").slice(0, 300);
       const text = `${RETRY}\n\n# ที่ติดอยู่\n${t.reason ?? reason}`;
       const gone = !!t.session && !terminals.view().some((s) => s.sessionId === t.session);
-      const lead = t.session ? "cli" : t.auto ? "advisor" : t.team.members.find((m) => m.lead)!.id;
       store.updateTask(t.id, {
-        ...(gone ? background(t, text) : { followup: { member: lead, text } }),
+        ...(gone ? unbound(t, text) : { followup: { member: "cli", text } }),
         status: "queued", retries: (t.retries ?? 0) + 1, decided: [...(t.decided ?? []), reason],
         round: 0, reason: undefined, awaiting: undefined, handoff: undefined, hold: false,
       });
@@ -480,52 +368,75 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     else if (!want && awake) { awake.kill(); awake = undefined; }
   }
 
+  const nudged = new Map<string, number>();
+  /** การ์ดที่ agent เงียบนานเกินไป สั่ง Orchestrator ให้เริ่มตัวนั้นใหม่ ครบสองครั้งให้คนดู */
+  function watch() {
+    const limit = store.config().stallMinutes * 60_000;
+    if (!(limit > 0)) return;
+    const now = Date.now();
+    for (const t of store.allTasks()) {
+      if (t.status !== "running" || t.adopted || !t.session || settling.has(t.id)) continue;
+      const sid = t.session;
+      if (now - Math.max(nudged.get(t.id) ?? 0, t.startedAt ?? now) < limit) continue;
+      const agents = terminals.agents(sid);
+      const top = agents.filter((a) => a.status === "doing" && !a.parent);
+      const quiet = top.filter((a) => now - Math.max(a.seenAt, ...agents.filter((c) => c.parent === a.id).map((c) => c.seenAt)) > limit);
+      // ไม่มี agent ทำอยู่และแชตว่าง แปลว่า Orchestrator หยุดไปเฉย ๆ
+      const idle = !top.length && terminals.ready(sid) && terminals.idleFor(sid) > limit;
+      if (!quiet.length && !idle) continue;
+      const minutes = Math.round(limit / 60_000);
+      const who = quiet.length ? quiet.map((a) => `${a.title} (id ${a.id})`).join(", ") : "Orchestrator";
+      nudged.set(t.id, now);
+      if ((t.stalls ?? 0) >= 2) {
+        store.updateTask(t.id, { status: "escalated", reason: `${who} ไม่มีความเคลื่อนไหวแม้สั่งเริ่มใหม่แล้ว 2 ครั้ง`, awaiting: "cli" });
+        notify(`ต้องให้คนดู: ${t.title}`);
+      } else {
+        const p = store.project(t.projectId)!;
+        const text = quiet.length
+          ? `${who} ไม่มีความเคลื่อนไหวเกิน ${minutes} นาที ใช้ TaskStop หยุดแล้วสร้างตัวใหม่ทำต่อจากของที่มีในโฟลเดอร์งาน`
+          : `ไม่มีความเคลื่อนไหวเกิน ${minutes} นาที ทำงานต่อจนจบและตอบสรุปตามรูปแบบ`;
+        try { terminals.say(sid, cli.again(p, t, text)); } catch { continue; }
+        store.updateTask(t.id, { stalls: (t.stalls ?? 0) + 1 });
+      }
+      changed();
+    }
+  }
+
   function tick() {
     retry();
     for (const p of store.projects()) if (store.batching(p)) void collect(p).catch((e) => console.error(`รวมงานของ ${p.name} ไม่สำเร็จ: ${e.message}`));
     pick();
-    const max = store.config().maxTasks;
+    const open = new Set(terminals.view().map((s) => s.sessionId));
+    // server ที่เพิ่งเปิดยังไม่รู้ว่า terminal ไหนเปิดอยู่
+    const known = terminals.loaded && !warmingUp();
+    if (known) for (const t of store.allTasks())
+      if (t.status === "running" && t.session && !t.adopted && !open.has(t.session) && !settling.has(t.id)) release(t);
+    watch();
     const all = store.allTasks();
     const finished = new Set(store.projects().flatMap((p) => store.tasks(p).filter((t) => batch.satisfied(p, t)).map((t) => t.id)));
     const ready = all.filter((t) => t.status === "queued" && !(t.waitUntil! > Date.now()) && (t.blockedBy ?? []).every((b) => finished.has(b)));
-    stayAwake(live.size > 0 || ready.length > 0 || all.some((t) => t.status === "running" || (t.status === "queued" && !!t.waitUntil)));
-    const open = new Set(terminals.view().map((s) => s.sessionId));
+    stayAwake(ready.length > 0 || all.some((t) => t.status === "running" || (t.status === "queued" && !!t.waitUntil)));
     // การ์ดที่กำลังรวม branch หลักอยู่ รอให้จบก่อนใช้ worktree
     for (const t of ready.filter((t) => t.session && !updating.has(t.id)).sort(queueOrder)) {
-      // terminal ที่เลือกให้ปิดไปแล้ว หรือไปทำอย่างอื่นก่อนได้รับงาน ปล่อยให้เลือกใหม่
       const sid = t.session!;
-      if (t.wait && !open.has(sid)) {
-        // server ที่เพิ่งเปิดยังไม่รู้ว่า terminal ไหนเปิดอยู่
-        if (!terminals.loaded) continue;
-        store.updateTask(t.id, background(t));
-        changed();
-      } else if (t.goal && !open.has(sid) && terminals.loaded) store.updateTask(t.id, unassigned(t));
-      else if (!t.wait && t.routed && (!open.has(sid) || (!t.followup && !delivering.has(sid) && !terminals.ready(sid)))) store.updateTask(t.id, unassigned(t));
+      if (!open.has(sid)) {
+        if (terminals.loaded) release(t);
+      }
+      // ไปทำอย่างอื่นก่อนได้รับงาน ปล่อยให้เลือกใหม่
+      else if (!t.wait && t.routed && !t.followup && !delivering.has(sid) && !terminals.ready(sid)) store.updateTask(t.id, unbound(t));
       else deliver(t);
     }
-    for (let task of ready.filter((t) => !t.session).sort(queueOrder)) {
-      if (live.has(task.id) || updating.has(task.id)) continue;
+    const full = lowDisk() !== undefined;
+    for (const task of ready.filter((t) => !t.session).sort(queueOrder)) {
+      if (updating.has(task.id) || (full && !task.ws)) continue;
       const sid = route(task);
-      if (sid) {
-        deliver(store.updateTask(task.id, { session: sid, routed: true }));
-        continue;
-      }
-      if (openingTab(task)) continue;
-      if (forTabs(task)) continue;
-      if (live.size >= max && !task.startNow) continue;
-      // โฟลเดอร์จริงแก้ได้ทีละงาน
-      if (task.place === "folder" && [...live.values()].some((l) => l.run.task.projectId === task.projectId && l.run.task.place === "folder")) continue;
-      const project = store.project(task.projectId);
-      if (project) start(task, project);
+      if (sid) deliver(store.updateTask(task.id, { session: sid, routed: true }));
     }
   }
 
-  // งานที่ค้างเป็น running จาก server ตัวก่อน งานที่ AI จัดทีมจำงานย่อยไว้จึงทำต่อเองได้
-  // งานใน terminal ไม่ได้หยุดตาม server
+  // การ์ดกำลังทำที่ไม่มี session มาจากรุ่นที่ยังรันเบื้องหลัง
   for (const t of store.allTasks().filter((t) => t.status === "running" && !t.session))
-    store.updateTask(t.id, t.auto
-      ? { status: "queued", followup: { member: "advisor", text: CONTINUE, resume: true } }
-      : { status: "stopped", reason: "server ถูกปิดระหว่างทำงาน ส่งข้อความเพื่อทำต่อได้" });
+    store.updateTask(t.id, { status: "queued", followup: { member: "advisor", text: CONTINUE, resume: true } });
 
   const updating = new Set<string>();
   const prs = new Map<string, sync.PrInfo>();
@@ -533,8 +444,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
   /** ส่งงานแก้ PR เข้าคิวเดิม terminal ที่ปิดไปแล้วเปลี่ยนเป็นทีมเบื้องหลัง */
   function requestFix(t: store.Task, out: Extract<sync.Outcome, { kind: "fix" }>) {
     const gone = !!t.session && !terminals.view().some((s) => s.sessionId === t.session);
-    const moved: Partial<store.Task> = gone ? background(t, out.text)
-      : { followup: { member: t.session ? "cli" : t.team.members.find((m) => m.lead)!.id, text: out.text } };
+    const moved: Partial<store.Task> = gone ? unbound(t, out.text) : { followup: { member: "cli", text: out.text } };
     store.updateTask(t.id, {
       ...moved, status: "queued", ws: out.ws, syncedBase: out.base, syncing: true, round: 0,
       reason: undefined, awaiting: undefined, hold: false,
@@ -548,8 +458,8 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     collecting.add(p.id);
     try {
       for (const t of keyed(p).filter(batch.pending)) {
-        if (live.has(t.id) || updating.has(t.id)) continue;
-        const still = () => { const now = store.findTask(t.id); return !!now && batch.pending(now) && !live.has(t.id); };
+        if (updating.has(t.id)) continue;
+        const still = () => { const now = store.findTask(t.id); return !!now && batch.pending(now); };
         updating.add(t.id);
         try {
           const out = await batch.integrate(p, store.findTask(t.id)!, still);
@@ -601,11 +511,11 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     if (p.keepUp !== false && tip) {
       const info = await sync.order(p, open().filter((t) => t.status === "pr"));
       // การ์ดที่แก้ไม่สำเร็จลองใหม่เมื่อ branch หลักขยับอีก
-      const due = open().filter((t) => !t.manual && !live.has(t.id)
+      const due = open().filter((t) => !t.manual
         && (t.status === "pr" || (t.status === "escalated" && t.syncing && t.syncedBase !== tip)))
         .sort((a, b) => (info.get(a.id)?.order ?? 99) - (info.get(b.id)?.order ?? 99));
       for (const t of due) {
-        const still = () => store.findTask(t.id)?.status === t.status && !live.has(t.id);
+        const still = () => store.findTask(t.id)?.status === t.status;
         updating.add(t.id);
         try {
           const out = await sync.update(p, t, still);
@@ -635,6 +545,14 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     if (JSON.stringify([...prs]) !== before) changed();
   }
 
+  /** worktree ของการ์ดที่เสร็จแล้วและของรอบ PR ที่จบแล้วกินดิสก์เปล่า ๆ */
+  async function tidy(p: store.Project) {
+    if (collecting.has(p.id)) return;
+    const done = store.tasks(p).filter((t) => t.status === "closed").map((t) => t.id);
+    const round = store.project(p.id)?.batch?.id;
+    await git.tidy(p, (name) => (name.startsWith("batch-") ? name !== `batch-${round}` : done.some((id) => name === id || name.startsWith(`${id}-`))));
+  }
+
   let sweeping = false;
   /** ย้ายงานที่ถูก merge แล้วไปเสร็จ แล้วตามแก้ PR ที่เหลือ */
   async function sweep() {
@@ -651,7 +569,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       const waiting = (t: store.Task) => !t.batched && !batch.pending(t) && (t.status === "pr" || t.status === "done" || (t.status === "escalated" && !!t.prUrl));
       for (const t of store.allTasks().filter((t) => waiting(t) && t.place === "worktree" && !t.manual)) {
         const project = store.project(t.projectId);
-        if (!project || live.has(t.id)) continue;
+        if (!project) continue;
         const state = await (opts.deps?.merged ?? git.merged)(project, t).catch(() => "open" as const);
         // ระหว่างรอ gh ผู้ใช้อาจสั่งงานต่อไปแล้ว
         if (state === "open" || store.findTask(t.id)?.status !== t.status) continue;
@@ -665,6 +583,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
         if (state !== "open") { await batch.close(p, state); changed(); }
       }
       for (const p of store.projects()) await keepUp(p).catch((e) => console.error(`ตาม PR ของ ${p.name} ไม่สำเร็จ: ${e.message}`));
+      for (const p of store.projects()) await tidy(p).catch((e) => console.error(`เก็บกวาด ${p.name} ไม่สำเร็จ: ${e.message}`));
       tick();
     } finally {
       sweeping = false;
@@ -673,7 +592,6 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
 
   const timers = [
     setInterval(tick, 1000),
-    setInterval(() => live.forEach(refreshSummary), 30_000),
     // งานที่ส่งเข้า terminal ต้องตามสถานะแม้ไม่มีใครเปิดหน้าเว็บ และมีงานรอหรือกำลังทำ ต้องรู้ว่า terminal ไหนว่างแม้ไม่มีใครเปิดหน้าเว็บ
     setInterval(() => (clients.size || store.allTasks().some((t) => ["queued", "running", "backlog"].includes(t.status))) && terminals.refresh(), 3000),
     setInterval(sweep, opts.sweepMs ?? 60_000),
@@ -687,20 +605,17 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       const mine = sessions.filter((s) => (p.git === false ? s.cwd === p.path || s.cwd.startsWith(`${p.path}/`) : store.repoRoot(s.cwd) === p.path));
       return { ...p, batching: store.batching(p), keepUp: p.keepUp !== false, autoPick: p.autoPick !== false, sessions: mine.length, busy: mine.some((s) => s.status === "busy") };
     }),
-    settings: { teamSize: store.teamSize(), permissionModel: store.config().permissionModel, run: store.config().run, allowAll: store.config().allowAll, unattended: store.config().unattended },
-    teams: teams.teams(),
-    roles: teams.ROLES,
+    settings: { teamSize: store.teamSize(), allowAll: store.config().allowAll, unattended: store.config().unattended },
+    lowDisk: lowDisk(),
     tasks: projects.flatMap((p) => keyed(p).map((t) => ({
       ...t, pr: t.status === "pr" && !t.batched ? prs.get(t.id) : undefined, satisfied: batch.satisfied(p, t), pending: batch.pending(t),
       batchPr: t.batched && t.batched.id === p.batch?.id ? p.batch?.prUrl : undefined,
     }))).sort(queueOrder),
-    running: Object.fromEntries([...live].map(([id, l]) => [id, { agents: l.run.states(), questions: l.run.questions, now: l.run.doing() }])),
     terminals: {
       sessions: sessions.map((s) => {
         const root = s.cwd ? store.repoRoot(s.cwd) : null;
         return { ...s, projectId: projects.find((p) => p.path === (root ?? s.cwd))?.id };
       }),
-      questions: terminals.questions,
     },
     };
   };
@@ -708,18 +623,14 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
   /** งานที่เคยเริ่มแล้วทำต่อจากเดิม ไม่เริ่มใหม่ */
   function resumption(t: store.Task): Partial<store.Task> {
     // การ์ดที่รอการ์ดอื่น tick เป็นคนดูว่า terminal ปิดไปแล้วหรือยัง
-    if (t.routed && !t.wait && !terminals.view().some((s) => s.sessionId === t.session)) return unassigned(t);
+    if (t.routed && !t.wait && !terminals.view().some((s) => s.sessionId === t.session)) return unbound(t);
     if (t.session || t.followup || !(Object.keys(t.sessions).length || t.steps?.length)) return {};
     return { followup: { member: t.team.members.find((m) => m.lead)!.id, text: CONTINUE, resume: true } };
   }
 
-  /** หยุดงานที่กำลังทำ แล้วรอจนจบจริงก่อนเปลี่ยนสถานะ */
-  async function halt(task: store.Task) {
-    const l = live.get(task.id);
-    if (l) {
-      l.run.stop();
-      await l.finished;
-    } else if (task.session && task.status === "running") stopTerminal(task.session);
+  /** หยุดงานที่กำลังทำก่อนเปลี่ยนสถานะ */
+  function halt(task: store.Task) {
+    if (task.session && task.status === "running") stopTerminal(task.session);
   }
 
   const column = (s: store.Status) => (s === "escalated" ? "stopped" : s === "pr" ? "done" : s);
@@ -745,7 +656,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       }
     }
     if (!same) {
-      if (to !== "running") await halt(task);
+      if (to !== "running") halt(task);
       task = store.findTask(task.id)!;
       if (to === "done" && task.place === "worktree" && task.ws?.branch && existsSync(task.ws.dir)) await git.commit(task.ws, task.title, task.title);
     }
@@ -757,7 +668,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       if (starting) Object.assign(patch, resumption(task), { startNow: to === "running", manual: false });
       else patch.manual = true;
       if (restart) patch.loops = undefined;
-      if (to === "backlog") Object.assign(patch, { hold: true, backlogAt: Date.now() }, task.routed ? unassigned(task) : {});
+      if (to === "backlog") Object.assign(patch, { hold: true, backlogAt: Date.now() }, task.routed ? unbound(task) : {});
       if (to === "stopped") patch.reason = "ผู้ใช้ย้ายมารอ";
       if (to === "done") patch.reason = "ย้ายมารีวิวเอง";
       if (to === "closed") patch.followup = undefined;
@@ -778,43 +689,30 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       // บัญชีอื่นไม่เกี่ยวกับบอร์ด ตอบว่างเพื่อให้ terminal ทำงานต่อตามปกติ
       if (!store.ownAccount(String(body.config_dir ?? ""))) return json({ output: null });
       if (typeof body.config_dir === "string") store.rememberConfigDir(body.config_dir);
-      return json({ output: await terminals.hook({ ...body, arctri: arctri.valid(body.arctri) }, signal, clients.size > 0) });
+      return json({ output: await terminals.hook(body) });
     }
     if (path === "/api/wake") {
       if (!store.ownAccount(String(body.config_dir ?? ""))) return json({ message: null, done: true });
       if (typeof body.config_dir === "string") store.rememberConfigDir(body.config_dir);
       const sid = String(body.session_id ?? "");
       if (!sid) return json({ message: null, done: true });
-      return json(await terminals.wake(sid, String(body.cwd ?? ""), signal, opts.wakeHoldMs ?? 240_000, body.hook_event_name,
-        { orchestrates: body.orchestrates, worker: body.worker, arctri: arctri.valid(body.arctri) }));
+      return json(await terminals.wake(sid, String(body.cwd ?? ""), signal, opts.wakeHoldMs ?? 240_000, body.hook_event_name, { orchestrates: body.orchestrates }));
     }
-    if (path === "/api/term/answer")
-      return terminals.answer(String(body.id), body) ? json({ ok: true }) : json({ error: "คำถามนี้ปิดแล้ว" }, 404);
-    if (path === "/api/teams") { const t = teams.saveTeam(body); changed(); return json(t); }
-    if (path === "/api/teams/delete") { teams.deleteTeam(String(body.id)); return ok(); }
     if (path === "/api/tasks") {
       // skill /stili:add ใน terminal ส่ง path ของโฟลเดอร์มาแทน id
       const root = typeof body.path === "string" ? store.repoRoot(body.path) ?? body.path : null;
       const p = root ? store.addProject(root) : store.project(body.projectId);
-      const auto = !body.teamId;
-      const team = auto ? teams.autoTeam() : teams.team(String(body.teamId));
-      if (!p || !team) return json({ error: "ไม่พบโปรเจกต์หรือทีม" }, 404);
+      if (!p) return json({ error: "ไม่พบโปรเจกต์" }, 404);
       const t = store.addTask(p, {
-        title: String(body.title ?? ""), body: String(body.body ?? ""), source: root ? "cli" : "web", team, auto, backlog: !!body.backlog,
+        title: String(body.title ?? ""), body: String(body.body ?? ""), source: root ? "cli" : "web", team: teams.autoTeam(), auto: true, backlog: !!body.backlog,
         openedBy: root ? { kind: "terminal" } : undefined,
       });
       tick();
       changed();
       return json({ ...t, key: store.taskKey(p, t) });
     }
-    if (path === "/api/answer") {
-      for (const l of live.values()) if (l.run.answer(String(body.id), body)) return json({ ok: true });
-      return json({ error: "คำถามนี้ปิดแล้ว" }, 404);
-    }
-
     const task = store.findTask(String(body.taskId ?? ""));
     if (!task) return json({ error: "ไม่พบงาน" }, 404);
-    const run = live.get(task.id)?.run;
     if (path === "/api/tasks/move") {
       const to = String(body.to) as store.Status;
       if (!["backlog", "queued", "running", "stopped", "done", "closed"].includes(to)) return json({ error: "ไม่มีคอลัมน์นั้น" }, 400);
@@ -822,9 +720,8 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       return move(store.findTask(task.id)!, to, body.before);
     }
     if (path === "/api/stop") {
-      if (run) run.stop();
-      else if (task.status === "queued" || (task.session && task.status === "running")) {
-        await halt(task);
+      if (task.status === "queued" || task.status === "running") {
+        halt(task);
         if (store.findTask(task.id)!.status !== "stopped")
           store.updateTask(task.id, { status: "stopped", reason: "ผู้ใช้สั่งหยุด", waitUntil: undefined, followup: undefined, startNow: false });
       }
@@ -833,13 +730,9 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     if (path === "/api/say") {
       const typed = String(body.text ?? "").trim().slice(0, 20_000);
       if (!typed) return json({ error: "ข้อความว่าง" }, 400);
-      const lead = task.session ? "cli" : task.auto ? "advisor" : task.team.members.find((m) => m.lead)!.id;
       // ผู้ตรวจเป้าหมายต้องเห็นสิ่งที่สั่งเพิ่มด้วย
       const asked = [...(task.asked ?? []), typed].slice(-5);
-      if (run) {
-        run.say(task.team.members.find((m) => m.lead)!.id, typed);
-        store.updateTask(task.id, { asked });
-      } else if (task.session && task.status === "running") {
+      if (task.session && task.status === "running") {
         terminals.say(task.session, typed);
         store.updateTask(task.id, { asked, ...(task.adopted ? { body: `${task.body}\n\n${typed}` } : {}) });
       }
@@ -847,7 +740,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       else if (task.status === "closed") return json({ error: "งานปิดแล้ว สร้างงานใหม่" }, 409);
       else {
         // งานจบแล้ว: เปิดต่อด้วย session เดิม
-        store.updateTask(task.id, { status: "queued", ...(task.adopted ? { body: `${task.body}\n\n${typed}` } : {}), followup: { member: lead, text: typed }, asked, loops: undefined, retries: undefined, manual: false, hold: false, awaiting: undefined });
+        store.updateTask(task.id, { status: "queued", ...(task.adopted ? { body: `${task.body}\n\n${typed}` } : {}), followup: { member: "cli", text: typed }, asked, loops: undefined, retries: undefined, manual: false, hold: false, awaiting: undefined });
         tick();
       }
       return ok();
@@ -897,6 +790,6 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     port: server.port!,
     tick,
     sweep,
-    stop() { shutdown = true; awake?.kill(); timers.forEach(clearInterval); live.forEach((l) => l.run.stop(SHUTDOWN)); server.stop(true); },
+    stop() { awake?.kill(); timers.forEach(clearInterval); server.stop(true); },
   };
 }

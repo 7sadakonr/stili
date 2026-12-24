@@ -1,6 +1,6 @@
-import { copyFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, rmSync, readdirSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { childEnv } from "./agent";
+import { childEnv } from "./shell";
 import { openBatch, stiliDir, type Project, type Task, type Workspace } from "./store";
 
 export async function run(cwd: string, cmd: string[]): Promise<string> {
@@ -195,6 +195,14 @@ export async function removeStep(p: Project, step: Workspace) {
   if (!step.branch?.startsWith("stili/")) throw new Error("ลบได้เฉพาะ worktree ของงานย่อย");
   await run(p.path, ["git", "worktree", "remove", "--force", step.dir]);
   await run(p.path, ["git", "branch", "-D", step.branch]);
+}
+
+/** ลบ worktree ที่เลิกใช้ ไม่ใช้ --force มีงานที่ยังไม่ commit git จะไม่ยอมลบ branch อยู่ครบ */
+export async function tidy(p: Project, unused: (name: string) => boolean): Promise<void> {
+  const root = join(stiliDir(p), "worktrees");
+  if (!existsSync(root)) return;
+  for (const name of readdirSync(root).filter(unused))
+    await run(p.path, ["git", "worktree", "remove", join(root, name)]).catch(() => {});
 }
 
 export const hasRemote = (dir: string) => run(dir, ["git", "remote", "get-url", "origin"]).then(() => true, () => false);

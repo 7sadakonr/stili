@@ -2,55 +2,42 @@
 import { expect, test, setDefaultTimeout } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { RateLimited, type AgentLike, type AgentOptions } from "../src/agent";
 import { again, brief } from "../src/cli";
 import * as git from "../src/git";
-import { advisorSystem } from "../src/prompts";
-import { Run } from "../src/runner";
 import { createServer } from "../src/server";
 import * as store from "../src/store";
-import { autoTeam, team } from "../src/teams";
+import { autoTeam } from "../src/teams";
 import { parseVerdict } from "../src/verdict";
-import { sandbox, sh } from "./fixtures";
+import { listed, sandbox, sh, terminal } from "./fixtures";
 
 setDefaultTimeout(30_000);
 
 const block = (v: object) => "```json\n" + JSON.stringify(v) + "\n```";
 const wait = (...keys: string[]) => block({ action: "wait", for: keys, reason: "ต้องใช้ voteSound.ts" });
-const assign = (title = "ทำ") => block({ action: "assign", tasks: [{ id: "1", title, accept: "มีไฟล์", instructions: "ทำ" }] });
 const done = block({ action: "done", title: "feat: เสร็จ", summary: "ทำแล้ว" });
 const until = async (f: () => unknown) => { for (let i = 0; i < 500 && !(await f()); i++) await Bun.sleep(20); expect(await f()).toBeTruthy(); };
 const now = (t: store.Task) => store.findTask(t.id)!;
 const read = (dir: string, file: string) => readFileSync(join(dir, file), "utf8");
 
-type Reply = string | ((o: AgentOptions) => string);
-/** server จริงกับ repo จริง Orchestrator ตอบตามลำดับ replies ครบแล้วค้างไว้ */
-function setup(replies: Reply[] = [], worker: (o: AgentOptions) => void = () => {}) {
+type Reply = string | ((dir: string) => string);
+/** server จริงกับ repo จริง claude ใน terminal ตอบตามลำดับ replies ครบแล้วค้างไว้ */
+function setup(replies: Reply[] = []) {
   const s = sandbox();
   const p = store.addProject(s.repo);
   const merged = new Set<string>();
   const heard: { text: string; cwd: string }[] = [];
-  const agent = (o: AgentOptions): AgentLike => {
-    let die = () => {};
-    return {
-      busy: false, say() {}, interrupt() {}, kill: () => die(),
-      ask: async (text) => {
-        o.onSession?.(`s-${o.role}`);
-        if (o.role === "reviewer") return block({ pass: true, reason: "ok" });
-        if (o.role !== "advisor") { worker(o); return "เสร็จ"; }
-        heard.push({ text, cwd: o.cwd });
-        const next = replies.shift();
-        if (next === undefined) return new Promise<string>((_, reject) => { die = () => reject(new Error("ปิด")); });
-        return typeof next === "string" ? next : next(o);
-      },
-    };
-  };
   const open = { cli: false };
-  const serve = () => {
+  const serve = (auto = true) => {
+    open.cli ||= auto;
     const app = createServer({
-      port: 0, token: "t", wakeHoldMs: 20_000, pickDelayMs: 3_600_000,
-      list: async () => (open.cli ? [{ sessionId: "cli1", cwd: s.repo, pid: 1, kind: "interactive", status: "idle" }] : []),
-      deps: { agent, merged: async (_p, t) => (merged.has(t.id) ? "merged" : "open"), openPr: async (ws, t, title, body) => { await git.commit(ws, title, body); return `https://pr/${t.id}`; } },
+      port: 0, token: "t", wakeHoldMs: 20_000, pickDelayMs: 3_600_000, idleMs: 0,
+      list: async () => (open.cli ? listed(s.repo, "cli1") : []),
+      deps: { merged: async (_p, t) => (merged.has(t.id) ? "merged" : "open"), openPr: async (ws, t, title, body) => { await git.commit(ws, title, body); return `https://pr/${t.id}`; } },
+    });
+    if (auto) terminal(app.port, s.repo, (text, cwd) => {
+      heard.push({ text, cwd });
+      const next = replies.shift();
+      return typeof next === "function" ? next(cwd) : next;
     });
     const headers = { authorization: "Bearer t", "content-type": "application/json" };
     const api = async (path: string, body?: object) =>
@@ -88,45 +75,40 @@ test("wait is parsed only with card keys and a reason, and the prompts explain i
   const s = sandbox();
   const p = store.addProject(s.repo);
   const t = store.addTask(p, { title: "ก", source: "web", team: autoTeam() });
-  const lead = autoTeam().members[0]!;
-  for (const text of [advisorSystem(lead, "worktree", 3), brief(p, t), again(p, t, "ต่อ")]) {
+  for (const text of [brief(p, t), again(p, t, "ต่อ")]) {
     expect(text).toContain('{"action":"wait"');
     expect(text).toContain("ห้ามใช้ needs_info หรือ escalate เพื่อขอให้คน merge");
   }
 });
 
-test("a custom team answering wait is told the format is wrong", async () => {
-  const s = sandbox();
-  const p = store.addProject(s.repo);
-  const t = store.addTask(p, { title: "ก", source: "web", team: { ...team("bugfix")!, verify: false } });
-  const agent = (): AgentLike => ({ busy: false, ask: async () => wait("REP-1"), say() {}, interrupt() {}, kill() {} });
-  await new Run(t, p, { agent }).start();
-  expect(now(t)).toMatchObject({ status: "escalated", reason: "Orchestrator ตอบผิดรูปแบบ" });
-});
-
 test("a waiting card queues itself, then continues in the same worktree with the merged file and its earlier work", async () => {
-  const t = setup([assign(), (o) => { writeFileSync(join(o.cwd, "half.txt"), "half"); sh(o.cwd, "git", "add", "-A"); sh(o.cwd, "git", "commit", "-qm", "half"); return wait("rep-1"); }],
-    (o) => writeFileSync(join(o.cwd, "mine.txt"), "mine"));
+  const t = setup([(dir) => {
+    writeFileSync(join(dir, "half.txt"), "half");
+    writeFileSync(join(dir, "mine.txt"), "mine");
+    sh(dir, "git", "add", "-A");
+    sh(dir, "git", "commit", "-qm", "half");
+    return wait("rep-1");
+  }]);
   const a = await t.prCard("เสียงโหวต");
   const { app, add } = t.serve();
   try {
     const b = await add("แก้เสียง");
     await until(() => now(b).wait);
-    expect(now(b)).toMatchObject({ status: "queued", blockedBy: [a.id], waited: [a.id], wait: { for: ["REP-1"], reason: "ต้องใช้ voteSound.ts" }, followup: { member: "advisor" } });
+    expect(now(b)).toMatchObject({ status: "queued", blockedBy: [a.id], waited: [a.id], wait: { for: ["REP-1"], reason: "ต้องใช้ voteSound.ts" }, followup: { member: "cli" } });
     expect(now(b).reason).toBeUndefined();
     expect(now(b).followup!.resume).toBeUndefined();
     const dir = now(b).ws!.dir;
     app.tick();
-    expect(t.heard).toHaveLength(2);
+    expect(t.heard).toHaveLength(1);
 
     t.mergePr(a);
     await app.sweep();
-    await until(() => t.heard.length === 3);
+    await until(() => t.heard.length === 2);
     expect(now(a).status).toBe("closed");
     expect(now(b).status).toBe("running");
     expect(now(b).wait).toBeUndefined();
-    expect(t.heard[2]!.cwd).toBe(dir);
-    expect(t.heard[2]!.text).toStartWith("ไม่ต้องรอ REP-1 แล้ว");
+    expect(t.heard[1]!.cwd).toBe(dir);
+    expect(t.heard[1]!.text).toContain("ไม่ต้องรอ REP-1 แล้ว");
     expect(["voteSound.ts", "half.txt", "mine.txt"].map((f) => existsSync(join(dir, f)))).toEqual([true, true, true]);
     expect(now(b).ws!.from).toBe(sh(t.repo, "git", "rev-parse", "main"));
   } finally {
@@ -149,7 +131,7 @@ test("a card with no work of its own fast-forwards and does not open an empty PR
     await until(() => now(b).status === "done");
     // merge ในเครื่องที่ยังไม่ push ก็ต้องเห็นไฟล์
     expect(existsSync(join(now(b).ws!.dir, "voteSound.ts"))).toBe(true);
-    expect(t.heard[1]!.text).toStartWith("ใช้เสียงสั้น");
+    expect(t.heard[1]!.text).toContain("\nใช้เสียงสั้น");
     expect(t.heard[1]!.text).toContain("ไม่ต้องรอ REP-1 แล้ว");
     expect(now(b).prUrl).toBeUndefined();
   } finally {
@@ -197,26 +179,9 @@ test("waiting for a closed card continues at once, and asking for it again escal
   }
 }, 30_000);
 
-test("a rate limit before the agent hears the wait is over keeps the message", async () => {
-  const t = setup([wait("REP-1"), () => { throw new RateLimited(Date.now() - 59_900); }]);
-  const a = await t.prCard("เสียงโหวต");
-  const { app, add } = t.serve();
-  try {
-    const b = await add("แก้เสียง");
-    await until(() => now(b).wait);
-    t.mergePr(a);
-    await app.sweep();
-    await until(() => { app.tick(); return t.heard.length === 3; });
-    expect(t.heard[2]!.text).toContain("ไม่ต้องรอ REP-1 แล้ว");
-    expect(t.heard[2]!.text).toContain("รวม origin/main ล่าสุด");
-  } finally {
-    app.stop();
-  }
-}, 30_000);
-
 test("a clash is aborted and named to the agent, and a dirty worktree is not merged", async () => {
   const t = setup([
-    (o) => { writeFileSync(join(o.cwd, "voteSound.ts"), "ของฉัน\n"); sh(o.cwd, "git", "add", "-A"); sh(o.cwd, "git", "commit", "-qm", "mine"); return wait("REP-1"); },
+    (dir) => { writeFileSync(join(dir, "voteSound.ts"), "ของฉัน\n"); sh(dir, "git", "add", "-A"); sh(dir, "git", "commit", "-qm", "mine"); return wait("REP-1"); },
   ]);
   const a = await t.prCard("เสียงโหวต");
   const { app, add } = t.serve();
@@ -283,7 +248,7 @@ function cli(t: ReturnType<typeof setup>, s: ReturnType<ReturnType<typeof setup>
 test("a terminal takes other work while its card waits, then continues that card", async () => {
   const t = setup();
   const a = await t.prCard("เสียงโหวต");
-  const s = t.serve();
+  const s = t.serve(false);
   const term = cli(t, s);
   try {
     let woken = await term.link();
@@ -328,7 +293,7 @@ test("a terminal takes other work while its card waits, then continues that card
 test("a terminal asking for a closed card is answered in the same session", async () => {
   const t = setup();
   const a = await t.prCard("เสียงโหวต");
-  const s = t.serve();
+  const s = t.serve(false);
   const term = cli(t, s);
   try {
     let woken = await term.link();
@@ -346,49 +311,31 @@ test("a terminal asking for a closed card is answered in the same session", asyn
   }
 }, 30_000);
 
-for (const [name, extra, restart] of [
-  ["routed", {}, false], ["asked for with /stili:goal", { session: "cli1", goal: true }, false], ["closed while the server was down", { session: "cli1", goal: true }, true],
-] as const)
-  test(`a background team continues when the terminal is gone: ${name}`, async () => {
-    const t = setup();
-    const a = await t.prCard("เสียงโหวต");
-    let s = t.serve();
-    const term = cli(t, s);
-    try {
-      const woken = await term.link();
-      const b = "goal" in extra
-        ? store.addTask(t.p, { title: "แก้เสียง", source: "cli", team: autoTeam(), auto: true, ...extra })
-        : await s.add("แก้เสียง");
-      s.app.tick();
-      await woken.message;
-      const dir = now(b).ws!.dir;
-      expect(!!now(b).routed).toBe(!("goal" in extra));
-      await term.stop(wait("REP-1"));
-      await until(() => now(b).wait);
-      if (restart) {
-        s.app.stop();
-        t.open.cli = false;
-        t.mergePr(a);
-        store.updateTask(a.id, { status: "closed" });
-        s = t.serve();
-        // ยังไม่เคยอ่านรายชื่อ session ห้ามถือว่าปิดไปแล้ว
-        s.app.tick();
-        expect(now(b).session).toBe("cli1");
-        await s.watch();
-      } else {
-        await term.end();
-        expect(now(b)).toMatchObject({ status: "queued", auto: true, followup: { member: "advisor" } });
-        t.mergePr(a);
-        await s.app.sweep();
-      }
-      await until(() => { s.app.tick(); return t.heard.length === 1; });
-      expect(now(b)).toMatchObject({ status: "running", auto: true, team: { id: "auto" } });
-      expect(now(b).session).toBeUndefined();
-      expect(t.heard[0]!.cwd).toBe(dir);
-      expect(t.heard[0]!.text).toStartWith("# งาน\nแก้เสียง");
-      expect(t.heard[0]!.text).toContain("ไม่ต้องรอ REP-1 แล้ว");
-      expect(read(dir, "voteSound.ts")).toBe("sound\n");
-    } finally {
-      s.app.stop();
-    }
-  }, 30_000);
+test("a waiting card whose claude is closed is continued by the next one", async () => {
+  const t = setup();
+  const a = await t.prCard("เสียงโหวต");
+  const s = t.serve(false);
+  const term = cli(t, s);
+  try {
+    const woken = await term.link();
+    const b = await s.add("แก้เสียง");
+    await woken.message;
+    const dir = now(b).ws!.dir;
+    await term.stop(wait("REP-1"));
+    await until(() => now(b).wait);
+    await term.end();
+    expect(now(b)).toMatchObject({ status: "queued", wait: { for: ["REP-1"] } });
+    expect(now(b).session).toBeUndefined();
+    t.mergePr(a);
+    await s.app.sweep();
+    const next = terminal(s.app.port, t.repo, () => {}, { sid: "cli1" });
+    t.open.cli = true;
+    await s.watch();
+    await until(() => { s.app.tick(); return next.heard.length === 1; });
+    expect(next.dirs[0]).toBe(dir);
+    expect(next.heard[0]).toContain("ไม่ต้องรอ REP-1 แล้ว");
+    expect(read(dir, "voteSound.ts")).toBe("sound\n");
+  } finally {
+    s.app.stop();
+  }
+}, 30_000);

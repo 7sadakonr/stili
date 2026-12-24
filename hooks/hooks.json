@@ -20,7 +20,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Agent|Bash|Edit|Write|NotebookEdit|mcp__.*arctri.*",
+        "matcher": "Agent|TaskStop|Bash|Edit|Write|NotebookEdit",
         "hooks": [
           {
             "type": "command",
@@ -92,7 +92,7 @@
           {
             "type": "command",
             "command": "bun \"${CLAUDE_PLUGIN_ROOT}/bin/stili.ts\" hook",
-            "timeout": 3600
+            "timeout": 60
           }
         ]
       }

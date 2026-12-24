@@ -2,7 +2,7 @@
 // กฎในโค้ดมาก่อนเสมอ AI ดูเฉพาะส่วนที่กฎไม่ได้ตัดสิน และเมื่อไม่แน่ใจให้ถามคน
 import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
-import { childEnv } from "./agent";
+import { childEnv } from "./shell";
 import { decide, inside, refusal, type Context } from "./policy";
 import { config, home } from "./store";
 

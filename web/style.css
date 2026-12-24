@@ -50,13 +50,4 @@ h2>.m{display:inline}
 .ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}
 .step{font-size:13px}.step.done{color:var(--ok)}.step.doing{color:var(--acc)}.step.failed{color:var(--bad)}
 .row{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}
-dialog{margin:auto;border:1px solid var(--line);border-radius:8px;padding:16px;width:min(640px,94vw);max-height:90vh;overflow:auto;background:var(--panel);color:var(--ink)}
-dialog label{display:block;margin-bottom:10px}
-dialog label>*{display:block;width:100%}
-menu{display:flex;gap:8px;justify-content:flex-end;margin-top:10px}
-fieldset{border:1px solid var(--line);border-radius:6px;padding:8px 10px;margin-bottom:10px}
-legend{padding:0 4px;font-size:12px;color:var(--mute)}
-.cols{display:grid;grid-template-columns:1fr 1fr;gap:0 10px}
-dialog label.inline{display:inline-flex;gap:6px;align-items:center;margin:0 14px 0 0}
-dialog label.inline>*{display:inline;width:auto}
 @media (max-width:900px){body{height:auto;min-height:100vh}main,main:has(#panel:not([hidden])){grid-template-columns:minmax(0,1fr);grid-template-rows:none}#board{grid-template-columns:minmax(0,1fr);grid-template-rows:none}.cards{max-height:50vh}}

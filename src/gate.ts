@@ -27,14 +27,6 @@ export function gate(job: Job, input: HookInput, agents: Sub[], pending: Spawn[]
   const main = !input.agent_id;
   const place = job.task.place;
 
-  // MCP ของ Arctri ห้ามเฉพาะตัวที่เปิด รวม ลบ หรือสั่ง agent ตัวที่อ่านหรือรายงานใช้ได้
-  if (tool.startsWith("mcp__")) {
-    const at = tool.lastIndexOf("__");
-    const name = tool.slice(at + 2);
-    return tool.slice(5, at).includes("arctri") && /^(space_(create|send|merge|delete)|agent_(spawn|send|close))$/.test(name)
-      ? { deny: `arctri ${name} ข้ามการตรวจของ stili ระหว่างงานจากบอร์ด ใช้ ${WORKER} แทน` } : null;
-  }
-
   if (tool === "Bash") {
     const why = blockedCommand(String(given.command ?? ""), { root: job.root, place });
     return why ? { deny: why } : null;
@@ -57,6 +49,8 @@ export function gate(job: Job, input: HookInput, agents: Sub[], pending: Spawn[]
 
   if (tool !== "Agent" || !job.orchestrate) return null;
   const type = String(given.subagent_type ?? "");
+  // worker แบบรอผลจะกันแชตหลักไว้ ทั้งคุณและ stili ส่งอะไรเข้าไปไม่ได้
+  if (main && given.run_in_background === false) return { deny: "สร้าง agent แบบ background (run_in_background: true) ให้แชตว่างรับคำสั่ง" };
   if (given.name) return { deny: "ห้ามสร้าง teammate อย่าใส่ name ใช้ subagent เท่านั้น" };
   const busy = (list: (Sub | Spawn)[]) => list.filter((a) => !("status" in a) || a.status === "doing");
   const running = busy([...agents, ...pending]);
