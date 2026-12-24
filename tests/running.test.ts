@@ -407,11 +407,22 @@ test("a pending question stops the glow everywhere while the session still repor
 
 /* ---------- agent ในแผง ---------- */
 
-test("panel pulses only the bar of a busy agent", async () => {
-  const page = await boot(state({ tasks: [task("t", "running")], runs: { t: running({ lead: "busy", dev: "idle" }) } }));
-  await page.open("t");
-  const bars = page.$("#members .agent .bar");
-  expect(bars.map((b) => [b.querySelector("b")!.textContent, b.querySelectorAll(".pulse").length > 0])).toEqual([["Lead", true], ["Dev", false]]);
+/** เปิดแผงของการ์ดที่แท็บ "คำสั่ง" */
+async function openLog(page: Awaited<ReturnType<typeof boot>>, id: string) {
+  await page.open(id);
+  page.$("#ptLog")[0]!.onclick();
+  await page.redraw();
+}
+
+test("log tab pulses only the button of a busy agent, and stops when it stops", async () => {
+  const members = ["busy", "idle", "waiting", "paused"].map((id) => ({ id, name: id, model: "sonnet", lead: id === "busy" }));
+  const card = task("t", "running", { team: { ...team, members } });
+  const page = await boot(state({ tasks: [card], runs: { t: running({ busy: "busy", idle: "idle", waiting: "waiting", paused: "paused" }) } }));
+  await openLog(page, "t");
+  const pulsing = () => page.$("#members .agents button").map((b) => [b.querySelector("b")!.textContent, b.querySelectorAll(".pulse").length]);
+  expect(pulsing()).toEqual([["busy", 1], ["idle", 0], ["waiting", 0], ["paused", 0]]);
+  await page.redraw(state({ tasks: [card], runs: { t: running({ busy: "idle", idle: "busy" }) } }));
+  expect(pulsing()).toEqual([["busy", 0], ["idle", 1], ["waiting", 0], ["paused", 0]]);
 });
 
 /* ---------- จังหวะและ CSS ---------- */
@@ -455,7 +466,7 @@ async function everything(now?: number) {
     sessions: [session("s", { working: true, status: "busy" }), session("live", { working: true, status: "busy" })],
   }), { now });
   page.$("#projects .item").find((e) => e.dataset.id === "p")!.onclick();
-  await page.open("t");
+  await openLog(page, "t");
   return page;
 }
 
@@ -467,7 +478,7 @@ const regions = (page: Page) => ({
   team: page.card("t"),
   terminal: page.card("u"),
   live: page.card("s:live"),
-  agent: page.$("#members .agent .bar")[0]!,
+  agent: page.$("#members .agents button")[0]!,
 });
 
 test("glowing elements keep the same phase across redraws", async () => {

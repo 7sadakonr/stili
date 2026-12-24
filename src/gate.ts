@@ -26,6 +26,14 @@ export function gate(job: Job, input: HookInput, agents: Sub[], pending: Spawn[]
   const main = !input.agent_id;
   const place = job.task.place;
 
+  // MCP ของ Arctri ห้ามเฉพาะตัวที่เปิด รวม ลบ หรือสั่ง agent ตัวที่อ่านหรือรายงานใช้ได้
+  if (tool.startsWith("mcp__")) {
+    const at = tool.lastIndexOf("__");
+    const name = tool.slice(at + 2);
+    return tool.slice(5, at).includes("arctri") && /^(space_(create|send|merge|delete)|agent_(spawn|send|close))$/.test(name)
+      ? { deny: `arctri ${name} ข้ามการตรวจของ stili ระหว่างงานจากบอร์ด ใช้ ${WORKER} แทน` } : null;
+  }
+
   if (tool === "Bash") {
     const why = blockedCommand(String(given.command ?? ""), { root: job.root, place });
     return why ? { deny: why } : null;

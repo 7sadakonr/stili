@@ -104,3 +104,18 @@ test("a rejected rate limit is reported with its reset time", async () => {
   await expect(a.ask("limit")).rejects.toMatchObject({ until: 2000000000_000 });
   a.kill();
 });
+
+test("background agents never inherit the Arctri tab", () => {
+  const home = process.env.STILI_HOME;
+  process.env.STILI_HOME = mkdtempSync(join(tmpdir(), "stili-cfg-"));
+  const keys = ["ARCTRI_SESSION", "ARCTRI_MCP_URL", "ARCTRI_MCP_TOKEN", "ARCTRI_PLUGIN_DIR"];
+  const saved = keys.map((k) => process.env[k]);
+  try {
+    for (const k of keys) process.env[k] = "x";
+    expect(Object.keys(childEnv()).filter((k) => k.startsWith("ARCTRI_"))).toEqual([]);
+  } finally {
+    keys.forEach((k, i) => { if (saved[i] === undefined) delete process.env[k]; else process.env[k] = saved[i]; });
+    if (home === undefined) delete process.env.STILI_HOME;
+    else process.env.STILI_HOME = home;
+  }
+});

@@ -48,6 +48,7 @@ ${t.body}${extras(t)}
 
 # วิธีทำ
 - ${where(t.ws)}
+- อย่าใช้ arctri spawn/worktree/merge ในงานนี้ stili เปิด worktree และรวมงานให้เอง
 ${t.orchestrated && !t.syncing ? orchestrate(t.ws?.dir ?? p.path) : loose()}${t.mode === "plan" ? PLAN_ONLY : ""}${t.interview ? `\n- ${INTERVIEW}` : ""}
 - เรื่องที่เดาได้ให้เดาแล้วบอกใน summary
 
