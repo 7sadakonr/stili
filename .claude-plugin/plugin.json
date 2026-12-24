@@ -1,5 +1,5 @@
 {
   "name": "stili",
-  "version": "0.15.0",
-  "description": "ศูนย์ควบคุม agent และ agent team บน localhost พร้อมดูและตอบ session ใน terminal"
+  "version": "1.0.0",
+  "description": "บอร์ดงานบน localhost สั่งงานแล้ว AI ทำจนได้ PR ให้รีวิว"
 }

@@ -85,7 +85,7 @@ export class Terminals {
     stopped?: (sessionId: string, lastText: string, pending: number) => void; ended?: (sessionId: string) => void;
     subagents?: (sessionId: string, list: Sub[]) => void;
     /** ผู้ใช้พิมพ์คำสั่งใน terminal */
-    prompted?: (sessionId: string, text: string) => void;
+    prompted?: (sessionId: string, text: string, cwd: string) => void;
     /** รอบนี้แก้ไฟล์หรือเปิด subagent */
     worked?: (sessionId: string, cwd: string, prompt: string) => void;
     interrupted?: (sessionId: string) => void;
@@ -161,7 +161,6 @@ export class Terminals {
   }
 
   view() {
-    const off = store.closedSessions();
     const ids = new Set([...this.listed.keys(), ...[...this.asks.values()].map((a) => a.sessionId)]);
     return [...ids].map((sessionId) => {
       const l = this.listed.get(sessionId);
@@ -170,7 +169,7 @@ export class Terminals {
         sessionId, cwd: l?.cwd ?? h?.cwd ?? "", kind: l?.kind ?? "interactive", name: l?.name, status: l?.status,
         waitingFor: l?.waitingFor, hooked: !!h, lastText: h?.lastText, messages: this.inbox.get(sessionId) ?? [],
         linked: this.waiters.has(sessionId), prompt: h?.prompt, working: h?.busy ?? l?.status === "busy",
-        agents: this.subs.get(sessionId) ?? [], accepts: !off.includes(sessionId), worker: this.isWorker(h), arctri: !!h?.arctri,
+        agents: this.subs.get(sessionId) ?? [], accepts: true, worker: this.isWorker(h), arctri: !!h?.arctri,
       };
     }).sort((a, b) => a.cwd.localeCompare(b.cwd));
   }
@@ -376,7 +375,7 @@ export class Terminals {
     // การแจ้งว่างานเบื้องหลังเสร็จไม่ใช่สิ่งที่ผู้ใช้พิมพ์
     if (event === "UserPromptSubmit") {
       Object.assign(this.hooked.get(sid)!, { busy: true, since: Date.now() }, notification ? {} : { prompt: input.prompt?.slice(0, 2000), idleTurn: true });
-      if (!notification && input.prompt) this.o.prompted?.(sid, input.prompt.slice(0, 2000));
+      if (!notification && input.prompt) this.o.prompted?.(sid, input.prompt.slice(0, 2000), this.hooked.get(sid)!.cwd);
     }
     else if (event === "PostToolBatch" && !input.agent_id) this.busy(sid, true);
     else if (event === "Stop") {
@@ -412,7 +411,8 @@ export class Terminals {
       if (ruled?.behavior === "allow") return reply({ behavior: "allow" });
       if (ruled?.behavior === "deny") return reply({ behavior: "deny", message: `stili ปฏิเสธ: ${ruled.reason}` });
       // ไม่มีใครเปิดหน้าเว็บ ไม่ต้องให้ hook ค้าง ยกเว้นคนงานที่ตอบได้จาก `stili asks`
-      if (!watching && !this.isWorker(this.hooked.get(sid))) return null;
+      // หน้าเว็บตอบคำขอไม่ได้ ค้างไว้เฉพาะแท็บคนงานที่ตอบได้จาก `stili asks`
+      if (!this.isWorker(this.hooked.get(sid))) return null;
       return new Promise((resolve) => {
         const a: Ask = { id: `t${++this.seq}`, sessionId: sid, agentId: input.agent_id, tool: String(input.tool_name), input: input.tool_input ?? {}, at: Date.now(), note: ruled?.reason, answered: ruled?.answered, resolve };
         this.asks.set(a.id, a);

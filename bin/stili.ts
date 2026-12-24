@@ -153,7 +153,7 @@ async function main([cmd, ...args]: string[]) {
   } else if (cmd === "open") {
     store.rememberConfigDir(process.env.CLAUDE_CONFIG_DIR ?? "");
     try { console.log(`เพิ่มโปรเจกต์: ${store.addProject(process.cwd(), { gitOnly: true }).name}`); }
-    catch { console.log("โฟลเดอร์นี้ไม่ใช่ git repo เพิ่มโปรเจกต์จากหน้าเว็บได้"); }
+    catch { console.log("โฟลเดอร์นี้ไม่ใช่ git repo จึงไม่ได้เพิ่มเป็นโปรเจกต์"); }
     const info = await ensureServer(args.filter((a) => a !== "--no-browser"));
     console.log(link(info));
     if (!args.includes("--no-browser")) Bun.spawn([process.platform === "darwin" ? "open" : "xdg-open", link(info)]);

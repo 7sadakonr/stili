@@ -1,0 +1,26 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "pulsing-dot",
+        "value": "*",
+        "files": [
+          "web/index.html"
+        ],
+        "createdAt": "2026-12-24T09:19:17.280Z",
+        "reason": "user asked (STI-13) for a glow or anything that shows work is running; applies only while an agent is running and stops under prefers-reduced-motion"
+      },
+      {
+        "rule": "dark-glow",
+        "value": "*",
+        "files": [
+          "web/index.html"
+        ],
+        "createdAt": "2026-12-24T09:19:17.305Z",
+        "reason": "user asked (STI-13) for a glow or anything that shows work is running; applies only while an agent is running and stops under prefers-reduced-motion"
+      }
+    ]
+  }
+}

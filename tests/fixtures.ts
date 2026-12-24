@@ -30,11 +30,8 @@ export function sandbox() {
   sh(repo, "git", "commit", "-qm", "init");
   sh(repo, "git", "remote", "add", "origin", remote);
   sh(repo, "git", "push", "-q", "origin", "main");
-  // เทสต์ส่วนใหญ่ตรวจโหมด PR แยก tests/batch เปิดโหมดรวมเอง
+  // ปิดค่าเริ่มต้นแบบทำเอง เทสต์ของโหมดนั้นเปิดเอง (tests/batch, tests/unattended, tests/tabs)
   mkdirSync(process.env.STILI_HOME, { recursive: true });
-  writeFileSync(join(process.env.STILI_HOME, "config.json"), '{"batching":false}');
-  // เทสต์ส่วนใหญ่ตรวจโหมด PR แยก เทสต์ของ branch รวมเปิดเอง
-  mkdirSync(process.env.STILI_HOME, { recursive: true });
-  writeFileSync(join(process.env.STILI_HOME, "config.json"), '{"batching":false}');
+  writeFileSync(join(process.env.STILI_HOME, "config.json"), '{"batching":false,"allowAll":false,"unattended":false,"run":"auto"}');
   return { root, repo, remote };
 }

@@ -5,6 +5,7 @@ import type { AgentOptions } from "../src/agent";
 import * as arctri from "../src/arctri";
 import { createServer } from "../src/server";
 import * as store from "../src/store";
+import { autoTeam } from "../src/teams";
 import { sandbox } from "./fixtures";
 
 setDefaultTimeout(30_000);
@@ -150,7 +151,8 @@ test("no tab is opened when turned off or outside tabs mode", async () => {
     try {
       await t.link("own");
       // โฟลเดอร์จริงไม่ถูกส่งเข้า claude ของผู้ใช้ในโหมด auto
-      await t.add({ place: "folder" });
+      store.addTask(t.p, { title: "ในโฟลเดอร์จริง", place: "folder", source: "web", team: autoTeam(), auto: true });
+      t.s.tick();
       await until(() => t.spawned.length > 0);
       expect(t.fake.of("agent_spawn")).toEqual([]);
     } finally {

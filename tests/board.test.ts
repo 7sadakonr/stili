@@ -70,8 +70,6 @@ test("dragging between columns starts, stops and keeps the work", async () => {
     await move("closed");
     expect(task(t.id).status).toBe("closed");
     expect((await api("/api/say", { taskId: t.id, text: "ต่อ" })).status).toBe(409);
-    expect((await api("/api/say", { taskId: t.id, text: "ต่อ", reopen: true, startNow: true })).status).toBe(200);
-    await until(() => heard.some((h) => h.role === "advisor" && h.text.startsWith("ต่อ")));
   } finally {
     server.stop();
   }
@@ -85,7 +83,8 @@ test("starting by hand ignores the task limit but not blockers", async () => {
     const add = async (title: string, extra: object = {}) => (await api("/api/tasks", { projectId: p.id, title, teamId: "solo", ...extra })).data;
     const first = await add("หนึ่ง");
     const second = await add("สอง");
-    const third = await add("สาม", { blockedBy: [first.id] });
+    const third = await add("สาม", { backlog: true });
+    store.updateTask(third.id, { blockedBy: [first.id] });
     await until(() => task(first.id).status === "running");
     expect(task(second.id).status).toBe("queued");
     expect((await api("/api/tasks/move", { taskId: third.id, to: "running" })).status).toBe(409);
@@ -101,15 +100,16 @@ test("an idle project picks one backlog card at a time, skipping held, new and s
   const { p } = project();
   const { server, api } = start(never, { pickDelayMs: 0 });
   try {
-    await api("/api/settings", { projectId: p.id, autoPick: false });
-    const add = async (title: string, priority: number) => (await api("/api/tasks", { projectId: p.id, title, priority, backlog: true, teamId: "solo" })).data;
+    store.setAutoPick(p.id, false);
+    const add = async (title: string, priority: number) => store.updateTask((await api("/api/tasks", { projectId: p.id, title, backlog: true, teamId: "solo" })).data.id, { priority });
     const low = await add("ต่ำ", 4);
     const held = await add("พัก", 1);
     const high = await add("สูง", 2);
-    await api("/api/tasks/update", { taskId: held.id, hold: true });
+    store.updateTask(held.id, { hold: true });
     server.tick();
     expect(task(high.id).status).toBe("backlog");
-    await api("/api/settings", { projectId: p.id, autoPick: true });
+    store.setAutoPick(p.id, true);
+    server.tick();
     await until(() => task(high.id).status === "running");
     server.tick();
     expect([task(low.id).status, task(held.id).status]).toEqual(["backlog", "backlog"]);
@@ -142,7 +142,7 @@ test("team size limits how many workers run together", async () => {
     return "เขียนแล้ว";
   });
   try {
-    await api("/api/settings", { teamSize: 2 });
+    store.saveConfig({ teamSize: 2 });
     expect((await api("/api/state")).data.settings).toEqual({ teamSize: 2, permissionModel: "haiku", run: "auto", allowAll: false, unattended: false });
     const t = (await api("/api/tasks", { projectId: p.id, title: "สี่งาน" })).data;
     await until(() => release.length === 2);
@@ -157,27 +157,7 @@ test("team size limits how many workers run together", async () => {
   }
 });
 
-test("a goal becomes ordered cards, and found work opens cards only one level deep", async () => {
-  const { p } = project();
-  let goal = true;
-  const { server, api } = start((o) => {
-    if (o.role !== "advisor") { writeFileSync(join(o.cwd, "a.txt"), o.role); return o.role === "reviewer" ? pass : "ทำแล้ว"; }
-    if (goal) { goal = false; return block({ action: "cards", cards: [{ id: "2", title: "หลัง", body: "ข", after: ["1"] }, { id: "1", title: "ก่อน", body: "ก", priority: 1 }] }); }
-    return never();
-  });
-  try {
-    const t = (await api("/api/tasks", { projectId: p.id, title: "เป้าหมาย", mode: "goal" })).data;
-    await until(() => task(t.id).status === "closed");
-    const cards = store.tasks(p).filter((c) => c.openedBy);
-    const first = cards.find((c) => c.title === "ก่อน")!, second = cards.find((c) => c.title === "หลัง")!;
-    expect(first).toMatchObject({ openedBy: { kind: "goal", task: t.id }, priority: 1, auto: true });
-    expect(second.blockedBy).toEqual([first.id]);
-    await until(() => task(first.id).status === "running");
-    expect(task(second.id).status).toBe("queued");
-  } finally {
-    server.stop();
-  }
-
+test("work found along the way opens cards only one level deep", async () => {
   const other = project();
   const found = [{ title: "บั๊กที่เจอ", body: "x" }, { title: "บั๊กที่เจอ", body: "ซ้ำ" }];
   let step = 0;
@@ -199,27 +179,6 @@ test("a goal becomes ordered cards, and found work opens cards only one level de
   }
 });
 
-test("plan mode waits for approval, then runs the planned steps", async () => {
-  const { p } = project();
-  const { server, api, heard } = start((o) => {
-    if (o.role === "advisor") return heard.filter((h) => h.role === "advisor").length === 1 ? assign(1) : done();
-    if (o.role === "reviewer") return pass;
-    writeFileSync(join(o.cwd, "planned.txt"), "x");
-    return "ทำแล้ว";
-  }, { deps: { openPr: async () => "https://example.com/pull/1" } });
-  try {
-    const t = (await api("/api/tasks", { projectId: p.id, title: "วางแผน", mode: "plan", model: "haiku" })).data;
-    await until(() => task(t.id).awaiting === "plan");
-    expect(task(t.id).status).toBe("escalated");
-    expect(heard.map((h) => [h.role, h.model])).toEqual([["advisor", "haiku"]]);
-    await api("/api/tasks/move", { taskId: t.id, to: "running" });
-    await until(() => task(t.id).status === "pr");
-    expect(heard.some((h) => h.role === "w1")).toBe(true);
-  } finally {
-    server.stop();
-  }
-});
-
 test("closing the server leaves an AI task to be picked up by the next one", async () => {
   const { p } = project();
   const first = start(never);
@@ -236,48 +195,12 @@ test("closing the server leaves an AI task to be picked up by the next one", asy
   }
 });
 
-test("attachments are stored safely, shown only when they are images, and handed to the agent", async () => {
-  const { p, repo } = project();
-  const { server, api, base, auth, heard } = start(never);
-  const upload = (name: string, data: string, headers: Record<string, string> = {}) =>
-    fetch(`${base}/api/upload?projectId=${p.id}&name=${encodeURIComponent(name)}`, { method: "POST", body: data, headers: { ...auth, "content-type": "application/octet-stream", ...headers } });
+test("a card added from the terminal goes to Backlog of that folder's project", async () => {
+  const { repo } = project();
+  const { server, api } = start(never);
   try {
-    expect((await upload("a.png", "x", { origin: "http://evil.example" })).status).toBe(403);
-    expect((await upload("a.png", "x", { "content-type": "text/plain" })).status).toBe(403);
-    expect((await upload("a.png", "x", { authorization: "Bearer no" })).status).toBe(401);
-    const image = (await (await upload("../../รูป หน้าจอ.png", "png")).json()) as { id: string; name: string };
-    expect(image.name).toBe("รูป หน้าจอ.png");
-    const page = (await (await upload("x.svg", "<svg/>")).json()) as { id: string };
-    const get = (id: string) => fetch(`${base}/api/upload?projectId=${p.id}&id=${encodeURIComponent(id)}`, { headers: auth });
-    expect((await get(image.id)).headers.get("x-content-type-options")).toBe("nosniff");
-    expect((await get(page.id)).status).toBe(404);
-    expect((await get("../tasks.json")).status).toBe(404);
-    expect((await api("/api/tasks", { projectId: p.id, title: "x", attachments: ["../../x.png"] })).status).toBe(400);
-    expect(sh(repo, "git", "status", "--porcelain")).toBe("");
-    const t = (await api("/api/tasks", { projectId: p.id, title: "ดูรูป", attachments: [image.id] })).data;
-    await until(() => heard.length);
-    const path = task(t.id).attachments![0]!.path;
-    expect(existsSync(path) && readFileSync(path, "utf8")).toBe("png");
-    expect(heard[0]!.text).toContain(path);
-  } finally {
-    server.stop();
-  }
-});
-
-test("@ lists project files, / lists skills and a mentioned skill reaches the agent", async () => {
-  const { p, repo } = project();
-  sh(repo, "mkdir", "-p", ".claude/skills/deploy");
-  writeFileSync(join(repo, ".claude/skills/deploy/SKILL.md"), "---\nname: deploy\ndescription: ขั้นตอน deploy\n---\nx\n");
-  const { server, api, heard } = start(never);
-  try {
-    expect((await api(`/api/files?projectId=${p.id}&q=sum`)).data).toEqual(["sum.js", "sum.test.js"]);
-    expect((await api(`/api/skills?projectId=${p.id}`)).data).toContainEqual({ name: "deploy", description: "ขั้นตอน deploy" });
-    // คำสั่งจาก terminal ลง Backlog
-    const added = (await api("/api/tasks", { path: repo, title: "ปล่อยรุ่น /deploy", backlog: true })).data;
+    const added = (await api("/api/tasks", { path: repo, title: "ปล่อยรุ่น", backlog: true })).data;
     expect(added).toMatchObject({ status: "backlog", openedBy: { kind: "terminal" }, source: "cli" });
-    await api("/api/tasks/move", { taskId: added.id, to: "running" });
-    await until(() => heard.length);
-    expect(heard[0]!.text).toContain(join(".claude", "skills", "deploy", "SKILL.md"));
   } finally {
     server.stop();
   }

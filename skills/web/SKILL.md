@@ -1,6 +1,6 @@
 ---
 name: web
-description: Open the stili web dashboard that controls agent teams and terminal sessions. Use when the user asks for the stili dashboard, web UI or /stili:web.
+description: Open the stili task board. Use when the user asks for the stili dashboard, web UI or /stili:web.
 allowed-tools: Bash(bun:*)
 ---
 

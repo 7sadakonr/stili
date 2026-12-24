@@ -36,23 +36,16 @@ export function system(member: Member, team: Team, place: Task["place"]): string
   return parts.filter(Boolean).join("\n\n");
 }
 
-export const advisorSystem = (member: Member, place: Task["place"], mode: Task["mode"], size: number) => `${common(place, true)}
+export const advisorSystem = (member: Member, place: Task["place"], size: number) => `${common(place, true)}
 
 ${member.prompt}
 
 คุณสั่งงานผ่านคำตอบเท่านั้น จบคำตอบด้วยบล็อก \`\`\`json หนึ่งบล็อก เลือกหนึ่งอย่าง:
-${mode === "goal" ? GOAL : ASSIGN(size)}
+${ASSIGN(size)}
 {"action":"needs_info","questions":["คำถาม"]}
 {"action":"escalate","reason":"ทำไม่ได้เพราะอะไร ลองอะไรไปแล้ว"}
 
 - เรื่องที่เดาได้ให้เดาแล้วบอกในคำตอบ ใช้ needs_info เฉพาะเมื่อเดาผิดแล้วงานใช้ไม่ได้`;
-
-export const GOAL = `{"action":"cards","cards":[{"id":"1","title":"ชื่อการ์ดสั้น ๆ","body":"ต้องทำอะไร ไฟล์ที่เกี่ยว และเกณฑ์ว่าเสร็จ","priority":2,"after":[]}]}
-งานนี้คือเป้าหมายใหญ่ ห้ามลงมือทำ ให้อ่านโค้ดแล้วแตกเป็นการ์ดบนบอร์ด:
-- ไม่เกิน 12 ใบ แต่ละใบทำและรีวิวแยกเป็น PR ของตัวเองได้
-- คนทำการ์ดไม่เห็นบทสนทนาของคุณ เขียน body ให้ครบในตัว
-- priority: 1 ด่วน, 2 สูง, 3 ปกติ, 4 ต่ำ
-- after คือ id ของการ์ดที่ต้อง merge ก่อน ใส่เท่าที่จำเป็นจริง และห้ามรอกันเป็นวง`;
 
 /** คำตอบเมื่อโค้ดที่ต้องใช้อยู่ในการ์ดอื่น ใช้ทั้งทีมเบื้องหลังและ claude ใน terminal */
 export const WAIT = `{"action":"wait","for":["รหัสการ์ด เช่น VOT-4"],"reason":"ต้องใช้ไฟล์อะไรจากการ์ดนั้น"}`;
@@ -76,11 +69,9 @@ ${WAIT}
 - ${WAIT_RULE}
 - ถ้าผู้ใช้แค่ถาม ให้ตอบแล้วจบด้วย done`;
 
-/** ไฟล์แนบและ skill ของงาน ให้ agent เปิดอ่านเอง */
+/** การ์ดอื่นที่ยังไม่ merge ให้ agent เลี่ยงการชนกัน */
 export const extras = (t: Task) =>
-  (t.nearby ? `\n\n# การ์ดอื่นที่ยังไม่ merge (เลี่ยงการแก้ที่ไม่จำเป็นในไฟล์เหล่านี้ และเขียนให้รวมกันได้)\n${t.nearby}` : "") +
-  (t.attachments?.length ? `\n\n# ไฟล์แนบ (เปิดดูด้วย Read ก่อนทำ)\n${t.attachments.map((f) => `- ${f.path}`).join("\n")}` : "") +
-  (t.skills?.length ? `\n\n# ผู้ใช้สั่งให้ใช้ skill (Read ไฟล์แล้วทำตาม)\n${t.skills.map((f) => `- /${f.name}: ${f.path}`).join("\n")}` : "");
+  t.nearby ? `\n\n# การ์ดอื่นที่ยังไม่ merge (เลี่ยงการแก้ที่ไม่จำเป็นในไฟล์เหล่านี้ และเขียนให้รวมกันได้)\n${t.nearby}` : "";
 
 export const stepBrief = (t: Task, s: Step) =>
   `# งานย่อยของคุณ\n${s.title}\n\n${s.instructions}\n\n# เกณฑ์ผ่าน\n${s.accept}\n\n# งานรวม${(t.steps?.length ?? 0) > 1 ? " (ไว้อ้างอิง คนอื่นทำส่วนที่เหลือ ทำเฉพาะงานย่อยของคุณ)" : ""}\n${t.title}\n${t.body}${extras(t)}`;

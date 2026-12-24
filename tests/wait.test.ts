@@ -89,11 +89,10 @@ test("wait is parsed only with card keys and a reason, and the prompts explain i
   const p = store.addProject(s.repo);
   const t = store.addTask(p, { title: "ก", source: "web", team: autoTeam() });
   const lead = autoTeam().members[0]!;
-  for (const text of [advisorSystem(lead, "worktree", "do", 3), brief(p, t), again(p, t, "ต่อ")]) {
+  for (const text of [advisorSystem(lead, "worktree", 3), brief(p, t), again(p, t, "ต่อ")]) {
     expect(text).toContain('{"action":"wait"');
     expect(text).toContain("ห้ามใช้ needs_info หรือ escalate เพื่อขอให้คน merge");
   }
-  expect(advisorSystem(lead, "worktree", "goal", 3)).not.toContain('"wait"');
 });
 
 test("a custom team answering wait is told the format is wrong", async () => {
@@ -193,9 +192,6 @@ test("waiting for a closed card continues at once, and asking for it again escal
     expect(t.heard[1]!.text).toContain("รวม origin/main ล่าสุดเข้า branch นี้แล้ว");
     expect(now(b).reason).toBe("เคยรอ REP-1 แล้ว แต่ยังขอรออีก: ต้องใช้ voteSound.ts");
     expect(now(b).blockedBy).toEqual([]);
-    // เริ่มใหม่ทั้งใบล้างประวัติการรอ
-    await fetch(`http://127.0.0.1:${app.port}/api/requeue`, { method: "POST", body: JSON.stringify({ taskId: b.id }), headers: { authorization: "Bearer t", "content-type": "application/json" } });
-    expect(now(b).waited).toBeUndefined();
   } finally {
     app.stop();
   }
@@ -351,7 +347,7 @@ test("a terminal asking for a closed card is answered in the same session", asyn
 }, 30_000);
 
 for (const [name, extra, restart] of [
-  ["routed", {}, false], ["chosen by the user", { sessionId: "cli1" }, false], ["closed while the server was down", { sessionId: "cli1" }, true],
+  ["routed", {}, false], ["asked for with /stili:goal", { session: "cli1", goal: true }, false], ["closed while the server was down", { session: "cli1", goal: true }, true],
 ] as const)
   test(`a background team continues when the terminal is gone: ${name}`, async () => {
     const t = setup();
@@ -360,10 +356,13 @@ for (const [name, extra, restart] of [
     const term = cli(t, s);
     try {
       const woken = await term.link();
-      const b = await s.add("แก้เสียง", extra);
+      const b = "goal" in extra
+        ? store.addTask(t.p, { title: "แก้เสียง", source: "cli", team: autoTeam(), auto: true, ...extra })
+        : await s.add("แก้เสียง");
+      s.app.tick();
       await woken.message;
       const dir = now(b).ws!.dir;
-      expect(!!now(b).routed).toBe(!("sessionId" in extra));
+      expect(!!now(b).routed).toBe(!("goal" in extra));
       await term.stop(wait("REP-1"));
       await until(() => now(b).wait);
       if (restart) {
