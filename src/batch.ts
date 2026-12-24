@@ -137,6 +137,10 @@ export async function settleCard(p: Project, t: Task, ws: Workspace, title: stri
 /** การ์ดที่เข้ารอบนี้แล้ว */
 export const joined = (p: Project, b: Batch) => store.tasks(p).filter((t) => t.batched?.id === b.id);
 
+/** สิ่งที่ stili ตัดสินใจแทนระหว่างไม่มีคนเฝ้า ผู้รีวิวต้องเห็น */
+export const decisions = (t: Task) => t.decided?.length
+  ? `\n\n### ติดแล้วลองใหม่เอง ${t.decided.length} ครั้ง\n${t.decided.map((d) => `- ${d}`).join("\n")}` : "";
+
 function describe(p: Project, b: Batch): { title: string; body: string } {
   const cards = joined(p, b);
   const title = cards.length === 1 ? cards[0]!.title : `รวม ${cards.length} งาน: ${cards.map((t) => store.taskKey(p, t)).join(", ")}`;
@@ -144,13 +148,17 @@ function describe(p: Project, b: Batch): { title: string; body: string } {
     `## ${store.taskKey(p, t)} ${t.title}`,
     t.handoff?.body ?? t.summary?.result ?? "",
     ...(t.results ?? []).map((r) => `- ${r}`),
-  ].join("\n")).join("\n\n");
+  ].join("\n") + decisions(t)).join("\n\n");
   return { title: git.unsigned(title).split("\n")[0]!.slice(0, 200), body: git.unsigned(`${body}\n\nย้อนได้ด้วยการ revert PR นี้`) };
 }
 
 export type OpenBatchPr = (dir: string, b: Batch, title: string, body: string) => Promise<string>;
-export const openBatchPr: OpenBatchPr = (dir, b, title, body) =>
-  git.run(dir, ["gh", "pr", "create", "--base", b.base, "--head", b.branch, "--title", title, "--body", body]);
+export const openBatchPr: OpenBatchPr = async (dir, b, title, body) => {
+  if (!b.prUrl) return git.run(dir, ["gh", "pr", "create", "--base", b.base, "--head", b.branch, "--title", title, "--body", body]);
+  // การ์ดใหม่เข้ามาใน PR เดิม หัวข้อและเนื้อต้องตามให้ทัน
+  await git.run(dir, ["gh", "pr", "edit", b.prUrl, "--title", title, "--body", body]);
+  return b.prUrl;
+};
 
 /** push branch รวมแล้วเปิด PR ใบเดียว เรียกซ้ำได้ ไม่ force-push และไม่เปิดซ้ำ */
 export async function publish(p: Project, open: OpenBatchPr = openBatchPr): Promise<void> {
@@ -160,9 +168,9 @@ export async function publish(p: Project, open: OpenBatchPr = openBatchPr): Prom
   const tip = await git.rev(p.path, ref(b));
   if (b.pushed !== tip) await git.run(p.path, ["git", "push", "-u", "origin", b.branch]);
   const { title, body } = describe(p, b);
-  const prUrl = b.prUrl ?? (await open(p.path, b, title, body));
+  const prUrl = await open(p.path, b, title, body);
   const now = live(p).batch;
-  if (now?.id === b.id) store.setBatch(p.id, { ...now, prUrl, pushed: tip, error: undefined });
+  if (now?.id === b.id) store.setBatch(p.id, { ...now, prUrl, pushed: tip, error: undefined, fails: undefined, retryAt: undefined });
 }
 
 /** PR รวมถูก merge หรือปิด: ย้ายการ์ดตามผลแล้วจบรอบ */

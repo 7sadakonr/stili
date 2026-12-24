@@ -16,6 +16,7 @@
   <div id="projects"></div>
   <label id="teamSizeRow" class="m">ลูกทีมทำพร้อมกันสูงสุด<select id="teamSize"></select></label>
   <label id="permissionRow" class="m">Permission agent ใช้ model<select id="permissionModel"></select></label>
+  <label class="m" title="ไม่รอคำตอบ การ์ดที่ติดจะลองใหม่เอง 2 ครั้ง แล้วจดสิ่งที่ตัดสินใจไว้ใน PR"><input type="checkbox" id="unattended"> ทำเองจนได้ PR</label>
   <label class="m" title="ไม่ถามสิทธิ์ บล็อกเฉพาะคำสั่งที่กฎห้าม ส่วน MCP และคำถามยังถามคุณ"><input type="checkbox" id="allowAll"> อนุญาตทั้งหมด ไม่ต้องถาม</label>
   <button id="addProject">+ เพิ่มโฟลเดอร์</button>
 </nav>
@@ -26,6 +27,7 @@
     <span id="path" class="m"></span>
   </div>
   <span class="sp"></span>
+  <span id="tally" class="m"></span>
   <input id="search" type="search" placeholder="ค้นหาการ์ด  /" aria-label="ค้นหาการ์ด" autocomplete="off">
   <label id="autoPickRow" class="m" hidden><input type="checkbox" id="autoPick"> AI หยิบจาก Backlog เอง</label>
   <label id="batchingRow" class="m" hidden><input type="checkbox" id="batching"> รวมงานเป็น PR เดียว</label>
@@ -145,7 +147,6 @@
     <label>ทีม<select id="teamPick"></select></label>
     <div class="cols">
       <label>ชื่อทีม<input id="teamName" required></label>
-      <label>เมื่อจบ<select id="teamFinish"><option value="branch">เก็บไว้ใน branch</option><option value="pr">เปิด PR</option></select></label>
       <label>จำนวนรอบสูงสุด<input id="teamRounds" type="number" min="1" max="10"></label>
       <label>เวลาสูงสุด (นาที)<input id="teamMinutes" type="number" min="1" max="240"></label>
     </div>

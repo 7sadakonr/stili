@@ -1,1 +1,1 @@
-{ "name": "stili", "version": "0.14.1", "private": true, "type": "module", "scripts": { "test": "bun test --parallel=4", "start": "bun bin/stili.ts open" } }
+{ "name": "stili", "version": "0.15.0", "private": true, "type": "module", "scripts": { "test": "bun test --parallel=4", "start": "bun bin/stili.ts open" } }

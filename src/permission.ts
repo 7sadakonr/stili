@@ -46,6 +46,14 @@ function withoutCd(command: string, root: string): string {
 }
 
 export async function assess(r: Request, judge: Judge = askModel): Promise<Ruling> {
+  const out = await ruling(r, judge);
+  if (out.behavior !== "ask" || !config().unattended) return out;
+  return { behavior: "deny", by: out.by, reason: r.tool === "AskUserQuestion" ? NOBODY : `ไม่มีคนอนุมัติ (${out.reason}) หาทางอื่นที่ไม่ต้องใช้สิทธิ์นี้` };
+}
+
+export const NOBODY = "ไม่มีคนรอตอบ ตัดสินใจเองโดยเลือกทางที่ปลอดภัยและย้อนง่าย แล้วเขียนไว้ใต้หัวข้อ \"ตัดสินใจเอง\" ในสรุปงาน";
+
+async function ruling(r: Request, judge: Judge): Promise<Ruling> {
   const rule = (behavior: Ruling["behavior"], reason: string): Ruling => ({ behavior, by: "rule", reason });
   if (r.tool === "AskUserQuestion") return rule("ask", "คำถามถึงคุณ");
   if (r.tool.startsWith("mcp__")) return rule("ask", "เครื่องมือ MCP ต่อกับบริการภายนอก");

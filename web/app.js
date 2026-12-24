@@ -232,7 +232,10 @@ function card(t) {
     : t.status === "queued" && t.waitUntil ? mark(t)
     : ["escalated", "stopped"].includes(t.status) ? t.reason?.split("\n")[0]
     : batchMark(t) ? batchMark(t)
-    : t.status === "pr" ? "เปิด PR แล้ว" : t.status === "done" ? t.reason ?? t.ws?.branch ?? "ตรวจแล้วกดปิดงาน" : null;
+    : t.status === "pr" ? "อยู่ใน PR แล้ว รอคุณรีวิว"
+    : t.status === "done" ? t.reason ?? (t.handoff && !t.manual ? "กำลังรวมเข้า PR" : t.ws?.branch ?? "ตรวจแล้วกดปิดงาน") : null;
+  // งานเบื้องหลัง: บอกว่าตอนนี้ติดอยู่กับอะไร
+  const now = t.status === "running" ? S.running[t.id]?.now : null;
   const calm = ["pr", "done", "queued", "backlog"].includes(t.status) && !asks;
   const term = t.session ? sessionOf(t) : null;
   const running = isRunning(t);
@@ -250,6 +253,8 @@ function card(t) {
     t.session && t.status === "running" ? stopButton("⏹ หยุด", () => post("/api/stop", { taskId: t.id })) : null,
     t.attachments?.length ? h("span", { className: "tag" }, `ไฟล์แนบ ${t.attachments.length}`) : null,
     shield(t),
+    now ? h("span", { className: "m" }, `⏳ ${now}`) : null,
+    t.retries ? h("span", { className: "m" }, `ลองใหม่เอง ${t.retries} ครั้ง`) : null,
     note ? h("span", { className: `m ${calm ? "" : "warn"}` }, note) : null,
     ...prNotes(t),
     !project ? h("span", { className: "m" }, projectName(t.projectId)) : null);
@@ -552,7 +557,6 @@ function renderHead(t) {
     t.status === "backlog" && t.hold ? act("ให้ AI หยิบได้", () => post("/api/tasks/update", { taskId: t.id, hold: false })) : null,
     busy || t.status === "queued" ? act("หยุดงาน", () => post("/api/stop", { taskId: t.id })) : null,
     !busy && ["done", "pr", "escalated", "stopped"].includes(t.status) ? act("ปิดงาน (เสร็จ)", () => move(t.id, "closed"), t.status === "done" && !t.pending ? "pri" : "") : null,
-    !busy && !t.pending && ["done", "escalated", "stopped"].includes(t.status) && t.ws?.branch ? act(batching ? "รวมเข้า PR รวม" : "เปิด PR", () => post("/api/pr", { taskId: t.id })) : null,
     link(t.prUrl, "เปิด PR ใน GitHub"),
     batchLink,
   ].filter(Boolean);
@@ -831,12 +835,13 @@ function renderBatch(chosen) {
   const mine = S.tasks.filter((t) => t.projectId === chosen?.id);
   const count = mine.filter((t) => t.batched && t.status === "pr").length, waiting = mine.filter((t) => t.pending).length;
   const parts = [link(prUrl, "รีวิว PR รวมใน GitHub") ?? (branch ? h("span", { className: "m" }, `branch รวม: ${branch}`) : null),
-    branch ? h("span", { className: "m" }, `รวมแล้ว ${count} ใบ${waiting ? ` · รอรวม ${waiting}` : ""} · ${prUrl ? "PR พร้อมรีวิว" : "กำลังสะสมงาน"}`) : null,
-    branch && !prUrl && count ? h("button", { type: "button", onclick: () => post("/api/batch/publish", { projectId: chosen.id }) }, "เปิด PR ตอนนี้") : null, error ? h("span", { className: "bad" }, `รวมงาน: ${error}`) : null].filter(Boolean);
+    branch ? h("span", { className: "m" }, `รวมแล้ว ${count} ใบ${waiting ? ` · รอรวม ${waiting}` : ""} · ${prUrl ? "PR พร้อมรีวิว" : "กำลังเปิด PR"}`) : null,
+    error ? h("span", { className: "bad" }, `รวมงาน: ${error}`) : null].filter(Boolean);
   $("batch").hidden = !parts.length;
   $("batch").replaceChildren(...parts);
 }
 $("permissionModel").onchange = () => post("/api/settings", { permissionModel: $("permissionModel").value });
+$("unattended").onchange = () => post("/api/settings", { unattended: $("unattended").checked });
 $("allowAll").onchange = () => post("/api/settings", { allowAll: $("allowAll").checked });
 $("teamSize").onchange = () => post("/api/settings", { teamSize: Number($("teamSize").value) });
 $("batching").onchange = () => post("/api/settings", { projectId: project, batching: $("batching").checked });
@@ -845,6 +850,9 @@ $("autoPick").onchange = () => post("/api/settings", { projectId: project, autoP
 
 function render() {
   $("allowAll").checked = S.settings.allowAll === true;
+  $("unattended").checked = S.settings.unattended === true;
+  const count = (f) => S.tasks.filter((t) => (!project || t.projectId === project) && f(t)).length;
+  $("tally").textContent = `รอรีวิว ${count((t) => t.status === "pr" || t.status === "done")} · กำลังทำ ${count((t) => t.status === "running" || t.status === "queued")} · รอคุณ ${count((t) => t.status === "escalated" || asksOf(t).length > 0)}`;
   renderProjects();
   renderControls();
   renderComposer();
@@ -1233,7 +1241,6 @@ function memberFields(m, i) {
 
 function renderDraft() {
   $("teamName").value = draft.name;
-  $("teamFinish").value = draft.finish;
   $("teamRounds").value = draft.maxRounds;
   $("teamMinutes").value = draft.maxMinutes;
   $("teamAllow").checked = draft.allowAll !== false;
@@ -1247,7 +1254,7 @@ function renderDraft() {
 
 function pickTeam(id) {
   const found = S.teams.find((t) => t.id === id);
-  draft = found ? structuredClone(found) : { name: "", finish: "branch", maxRounds: 3, maxMinutes: 30, allowAll: true, verify: false, members: [{ name: "Agent", model: "sonnet", prompt: "", canEdit: true, lead: true }] };
+  draft = found ? structuredClone(found) : { name: "", finish: "pr", maxRounds: 3, maxMinutes: 30, allowAll: true, verify: false, members: [{ name: "Agent", model: "sonnet", prompt: "", canEdit: true, lead: true }] };
   options([...S.teams.map((t) => [t.id, t.name]), ["", "+ ทีมใหม่"]], found?.id ?? "")($("teamPick"));
   $("teamError").textContent = "";
   renderDraft();
@@ -1256,7 +1263,7 @@ function pickTeam(id) {
 $("manage").onclick = () => { pickTeam(S.teams[0]?.id); $("teamDialog").showModal(); };
 $("teamPick").onchange = () => pickTeam($("teamPick").value);
 $("teamClose").onclick = () => $("teamDialog").close();
-for (const [id, key] of [["teamName", "name"], ["teamFinish", "finish"], ["teamRounds", "maxRounds"], ["teamMinutes", "maxMinutes"]])
+for (const [id, key] of [["teamName", "name"], ["teamRounds", "maxRounds"], ["teamMinutes", "maxMinutes"]])
   $(id).onchange = () => (draft[key] = $(id).value);
 $("addMember").onclick = () => {
   draft.members.push({ name: `สมาชิก ${draft.members.length + 1}`, model: "sonnet", prompt: "", canEdit: false, lead: !draft.members.length });
@@ -1287,6 +1294,8 @@ $("teamDelete").onclick = async () => {
   $("teamError").className = "bad";
 };
 
+// เวลาที่ใช้และคำสั่งที่รันอยู่เปลี่ยนโดยไม่มี event สถานะ
+setInterval(() => { if (Object.keys(S.running).length && !document.hidden) refresh(); }, 3000);
 const stream = new EventSource("/api/stream");
 stream.addEventListener("event", (e) => {
   const entry = JSON.parse(e.data);

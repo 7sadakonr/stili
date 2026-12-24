@@ -53,11 +53,11 @@ export function autoTeam(model?: string): Team {
 
 export const PRESETS: Team[] = [
   {
-    id: "solo", name: "agent เดี่ยว", finish: "branch", maxRounds: 3, maxMinutes: 60, allowAll: true, verify: false,
+    id: "solo", name: "agent เดี่ยว", finish: "pr", maxRounds: 3, maxMinutes: 60, allowAll: true, verify: false,
     members: [m("agent", "Agent", "sonnet", true, "คุณคือผู้ช่วยเขียนโค้ดที่ทำงานตามคำสั่งของผู้ใช้ เสร็จแล้วรายงานสั้น ๆ ว่าทำอะไรไป", true)],
   },
   {
-    id: "dev", name: "ทีมพัฒนา", finish: "branch", maxRounds: 6, maxMinutes: 90, allowAll: true, verify: true,
+    id: "dev", name: "ทีมพัฒนา", finish: "pr", maxRounds: 6, maxMinutes: 90, allowAll: true, verify: true,
     members: [
       m("lead", "หัวหน้า", "opus", false, "คุณคือหัวหน้าทีมพัฒนา อ่านโค้ด แตกงานเป็นชิ้นที่ทำพร้อมกันได้ แล้วตรวจผลด้วยตัวเองก่อนปิดงาน", true),
       m("writer", "คนเขียน", "sonnet", true, "คุณเขียนโค้ดตามที่หัวหน้าสั่ง ตามแบบของโค้ดเดิม แล้วรายงานว่าแก้ไฟล์ไหนอย่างไร"),
@@ -104,7 +104,7 @@ export function clean(input: any): Team {
     id: /^[a-z0-9-]{1,30}$/.test(input.id ?? "") ? input.id : newId(),
     name: text(input.name, "ชื่อทีม", 40),
     members,
-    finish: input.finish === "pr" ? "pr" : "branch",
+    finish: "pr",
     maxRounds: count(input.maxRounds, 3, 10),
     maxMinutes: count(input.maxMinutes, 30, 240),
     allowAll: input.allowAll !== false,

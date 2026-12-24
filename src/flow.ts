@@ -100,7 +100,7 @@ export class Flow extends Run {
           continue;
         }
         await this.assign(v);
-        if (this.task.mode === "plan")
+        if (this.task.mode === "plan" && !store.config().unattended)
           return this.finish("escalated", { awaiting: "plan", reason: "แผนพร้อมแล้ว กด \"ทำตามแผน\" เพื่อเริ่ม หรือส่งข้อความให้แก้แผน" });
       }
       const failed = await this.execute();

@@ -56,7 +56,9 @@ function board(s: any, all: boolean): string {
         : t.status === "queued" && s.settings.run === "tabs" && !t.background && mine.length ? "รอคนงานว่าง"
         : t.prUrl ?? t.reason?.split("\n")[0] ?? "";
       const steps = t.status === "running" || t.status === "escalated" ? (t.steps ?? []).map((x: any) => `${x.id} ${MARK[x.status]}`).join(" ") : "";
+      const now = t.status === "running" ? s.running[t.id]?.now : undefined;
       out.push(`  ${t.key.padEnd(8)} ${STATUS[t.status].padEnd(8)} ${t.title.split("\n")[0].slice(0, 50)}${where ? `  — ${where}` : ""}${steps ? `  [${steps}]` : ""}`);
+      if (now) out.push(`           ⏳ ${now}`);
     }
   }
   const waiting = asks(s);

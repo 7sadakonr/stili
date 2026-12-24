@@ -2,10 +2,10 @@ import { appendFileSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ClaudeAgent, RateLimited, childEnv, type AgentEvent, type AgentLike, type AgentOptions, type ToolReply, type ToolRequest } from "./agent";
-import { settleCard, type OpenBatchPr } from "./batch";
+import { settleCard, type OpenBatchPr, decisions } from "./batch";
 import * as git from "./git";
 import { blockedCommand } from "./guard";
-import { assess, what, type Judge } from "./permission";
+import { assess, what, type Judge, NOBODY } from "./permission";
 import { decide, safeCommand } from "./policy";
 import { INTERVIEW, intro, review, system } from "./prompts";
 import * as store from "./store";
@@ -87,7 +87,26 @@ export class Run {
     }));
   }
 
+  /** คำสั่งตรวจที่ stili กำลังรันเอง */
+  private verifying?: { command: string; since: number };
+  /** เครื่องมือล่าสุดของแต่ละคน ลบเมื่อได้ผลกลับ เหลืออยู่แปลว่ายังรันไม่เสร็จ */
+  private using = new Map<string, { text: string; since: number }>();
+
+  /** หนึ่งบรรทัดบอกว่าการ์ดนี้ติดอยู่กับอะไร */
+  doing(now = Date.now()): string {
+    const took = (since: number) => { const s = Math.round((now - since) / 1000); return s < 60 ? `${s} วิ` : `${Math.floor(s / 60)} นาที`; };
+    if (this.pending.size) return "รอคุณตอบ";
+    if (this.verifying) return `stili กำลังตรวจ: ${this.verifying.command.slice(0, 80)} · ${took(this.verifying.since)}`;
+    const busy = Object.entries(this.states()).filter(([, state]) => state === "busy").map(([id]) => {
+      const tool = this.using.get(id), name = this.member(id)?.name ?? id;
+      return tool ? `${name} รัน ${tool.text} · ${took(tool.since)}` : `${name} กำลังคิด`;
+    });
+    return busy.join(" | ") || "รอผลงานเบื้องหลัง";
+  }
+
   protected log(e: AgentEvent) {
+    if (e.kind === "tool") this.using.set(e.role, { text: e.text.replace(/\s+/g, " ").slice(0, 80), since: Date.now() });
+    else if (e.kind === "output" || e.kind === "text") this.using.delete(e.role);
     const entry = { ...e, at: Date.now(), taskId: this.task.id };
     const logs = join(store.stiliDir(this.project), "logs");
     mkdirSync(logs, { recursive: true });
@@ -147,6 +166,7 @@ export class Run {
   }
 
   private askUser(m: Member, tool: string, input: any, note?: string): Promise<ToolReply> {
+    if (store.config().unattended) return Promise.resolve({ behavior: "deny", message: NOBODY });
     return new Promise((resolve) => {
       const id = `${this.task.id}-${++this.seq}`;
       this.pending.set(id, { id, taskId: this.task.id, role: m.id, tool, input, note, resolve });
@@ -224,7 +244,8 @@ export class Run {
 
   /** รันคำสั่งตรวจเอง ไม่เชื่อรายงานของ agent */
   protected async runCheck(command: string, dir = this.ws!.dir): Promise<{ ok: boolean; output: string }> {
-    const result = await runShell(command, dir, `${this.task.id}-${++this.seq}`, this.checking);
+    this.verifying = { command, since: Date.now() };
+    const result = await runShell(command, dir, `${this.task.id}-${++this.seq}`, this.checking).finally(() => (this.verifying = undefined));
     if (this.stopped) throw new Error(this.stopped);
     return result;
   }
@@ -249,22 +270,28 @@ export class Run {
     return null;
   }
 
-  /** ปิดงานที่ผ่านแล้ว: commit หรือเปิด PR ตามทีม ส่วนโฟลเดอร์จริงปล่อยไว้ให้ผู้ใช้ */
+  /** ปิดงานที่ผ่านแล้ว: เปิด PR (หรือเข้า PR รวม) เสมอ ส่วนโฟลเดอร์จริงปล่อยไว้ให้ผู้ใช้ */
   private async deliver(title: string, summary: string, byLead = true) {
     await this.idle();
     if (this.task.place === "folder") return this.finish("done");
-    // คุยกับลูกทีมตรง ๆ หัวหน้ายังไม่ได้ตรวจ จึงไม่เปิด PR ใหม่
-    if (!this.task.prUrl && byLead && this.task.team.finish === "pr" && store.batching(this.project)) {
-      const patch = await settleCard(this.project, this.task, this.ws!, title, summary);
-      return this.finish(patch.status!, patch);
+    if (!this.task.prUrl) {
+      // คุยกับลูกทีมตรง ๆ หัวหน้ายังไม่ได้ตรวจ จึงไม่เปิด PR ใหม่
+      if (byLead && store.batching(this.project)) {
+        const patch = await settleCard(this.project, this.task, this.ws!, title, summary);
+        return this.finish(patch.status!, patch);
+      }
+      if (!(await git.commit(this.ws!, title, summary))) {
+        this.note("ไม่มีไฟล์ที่เปลี่ยน");
+        return this.finish("done", { reason: "ไม่มีไฟล์ที่เปลี่ยน จึงไม่มี PR" });
+      }
+      if (!byLead) return this.finish("done");
+      if (!(await git.hasRemote(this.ws!.dir))) {
+        this.note("โปรเจกต์ไม่มี remote จึงไม่เปิด PR");
+        return this.finish("done", { reason: `โปรเจกต์ไม่มี remote งานอยู่ใน ${this.ws!.branch}` });
+      }
     }
-    if (this.task.prUrl || (byLead && this.task.team.finish === "pr")) {
-      const url = await this.deps.openPr(this.ws!, this.task, title, summary);
-      return this.finish("pr", { prUrl: url });
-    }
-    const changed = await git.commit(this.ws!, title, summary);
-    if (!changed) this.note("ไม่มีไฟล์ที่เปลี่ยน");
-    this.finish("done");
+    const url = await this.deps.openPr(this.ws!, this.task, title, `${summary}${decisions(this.task)}`);
+    this.finish("pr", { prUrl: url });
   }
 
   private async dispatch(v: Extract<Verdict, { action: "dispatch" }>): Promise<string> {
@@ -382,7 +409,7 @@ export class Run {
       let first = !said ? intro(this.task, store.memory(this.project))
         : this.task.sessions[target.id] ? said
         : `${intro(this.task, store.memory(this.project))}\n\n# ข้อความจากผู้ใช้\n${said}`;
-      this.canAsk = !said && !!this.task.interview;
+      this.canAsk = !said && !!this.task.interview && !store.config().unattended;
       if (this.canAsk) first = `${first}\n\n${INTERVIEW}`;
       // งานที่พักกลางทางอาจแก้ไฟล์ไปแล้ว ต้องตรวจก่อนจบ
       this.edited = resumed || target.canEdit;

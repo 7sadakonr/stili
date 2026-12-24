@@ -70,6 +70,7 @@ test("members of one dispatch run in parallel and one failure is reported to the
   const heard: string[] = [];
   const replies = [dispatch(["writer", "แก้ sum"], ["คนเทสต์", "เทสต์"]), done()];
   await new Run(task, p, {
+    openPr: async () => "https://example.test/pr/1",
     agent: fake(async (o, text) => {
       if (o.role === "lead") { heard.push(text); return replies.shift()!; }
       peak = Math.max(peak, ++running);
@@ -83,8 +84,8 @@ test("members of one dispatch run in parallel and one failure is reported to the
   expect(peak).toBe(2);
   expect(heard[1]).toContain("แก้แล้ว");
   expect(heard[1]).toContain("ทำงานล้มเหลว\nเครื่องมือพัง");
-  // ทีมแบบ branch commit ไว้แต่ไม่ push
-  expect(store.findTask(task.id)).toMatchObject({ status: "done" });
+  // commit ใน branch ของงาน การ push เป็นหน้าที่ของ openPr
+  expect(store.findTask(task.id)).toMatchObject({ status: "pr", prUrl: "https://example.test/pr/1" });
   expect(sh(p.path, "git", "show", `stili/${task.id}:sum.js`)).toContain("a + b");
   expect(sh(remote, "git", "branch", "--list", "stili/*")).toBe("");
 });
@@ -126,10 +127,10 @@ test("escalates after the round limit; consulting a read-only member is free", a
   expect(n).toBe(5);
 });
 
-test("pr team that changed nothing escalates instead of opening a PR", async () => {
+test("a card that changed nothing says why there is no PR", async () => {
   const { p, task } = setup();
   await new Run(task, p, { agent: fake(done) }).start();
-  expect(store.findTask(task.id)!.reason).toContain("ไม่มีการแก้ไข");
+  expect(store.findTask(task.id)).toMatchObject({ status: "done", reason: "ไม่มีไฟล์ที่เปลี่ยน จึงไม่มี PR" });
 });
 
 test("without allow all, a risky tool waits for the user and the answer reaches the agent", async () => {
@@ -170,7 +171,7 @@ test("a plain folder can only be used in folder mode", () => {
 test("teams need one lead and a sane model name", () => {
   sandbox();
   const base = { name: "t", members: [{ id: "a", name: "A", model: "sonnet", lead: true }] };
-  expect(teams.saveTeam(base).finish).toBe("branch");
+  expect(teams.saveTeam({ ...base, name: "t", finish: "branch" } as any).finish).toBe("pr");
   expect(() => teams.saveTeam({ ...base, name: "u", members: [{ ...base.members[0], lead: false }] })).toThrow("หัวหน้า");
   expect(() => teams.saveTeam({ ...base, name: "v", members: [{ ...base.members[0], model: "--dangerously-skip-permissions" }] })).toThrow("model");
   expect(() => teams.saveTeam(base)).toThrow("มีทีมชื่อนี้แล้ว");
@@ -215,10 +216,10 @@ test("a plan is followed straight away and failing checks send the work back", a
       return "แก้แล้ว";
     },
   );
-  await new Run(task, p, { agent }).start();
+  await new Run(task, p, { agent, openPr: async () => "https://example.test/pr/1" }).start();
   expect(heard[1]).toContain("ไม่ต้องรออนุมัติ");
   expect(heard[3]).toContain("คำสั่งตรวจ `bun test` ไม่ผ่าน");
-  expect(store.findTask(task.id)).toMatchObject({ status: "done", round: 2, plan: { checks: ["bun test"] } });
+  expect(store.findTask(task.id)).toMatchObject({ status: "pr", round: 2, plan: { checks: ["bun test"] } });
 });
 
 test("the reviewer can reject, and the task escalates without a PR after the limit", async () => {
@@ -241,9 +242,9 @@ test("a team with verify is asked for a plan first", async () => {
     fix(o.cwd);
     return "แก้แล้ว";
   });
-  await new Run(task, p, { agent }).start();
+  await new Run(task, p, { agent, openPr: async () => "https://example.test/pr/1" }).start();
   expect(heard[1]).toContain("ส่ง plan");
-  expect(store.findTask(task.id)!.status).toBe("done");
+  expect(store.findTask(task.id)!.status).toBe("pr");
 });
 
 test("the lead may ask once during the interview round only", async () => {
