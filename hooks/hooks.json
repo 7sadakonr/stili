@@ -20,7 +20,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Agent",
+        "matcher": "Agent|Bash|Edit|Write|NotebookEdit",
         "hooks": [
           {
             "type": "command",

@@ -4,6 +4,8 @@ import * as cli from "./cli";
 import * as context from "./context";
 import { Flow } from "./flow";
 import * as git from "./git";
+import { gate, REVIEWER, stepOf, WORKER, type Job } from "./gate";
+import { assess, what } from "./permission";
 import { extras } from "./prompts";
 import { CONTINUE, Run, SHUTDOWN, type Deps } from "./runner";
 import { Terminals, type Sub } from "./sessions";
@@ -11,7 +13,7 @@ import * as store from "./store";
 import * as sync from "./sync";
 import { summarize } from "./summarizer";
 import * as teams from "./teams";
-import { MODELS } from "./verdict";
+import { MODELS, parseReview } from "./verdict";
 
 const WEB = join(import.meta.dir, "..", "web");
 const FILES: Record<string, string> = { "/": "index.html", "/app.js": "app.js", "/style.css": "style.css" };
@@ -67,9 +69,35 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     },
     subagents: (sid, list) => {
       for (const t of cliTasks(sid, "running")) {
-        store.updateTask(t.id, { steps: stepsOf(list, t.steps) });
+        store.updateTask(t.id, { steps: t.orchestrated ? progress(list, t.steps) : stepsOf(list, t.steps) });
         changed();
       }
+    },
+    gate: (sid, input, agents, pending) => {
+      const job = boardJob(sid);
+      if (!job) return null;
+      const g = gate(job, input, agents, pending, store.teamSize());
+      if (!g) return null;
+      const out = (permissionDecision: "allow" | "deny", permissionDecisionReason?: string) =>
+        ({ deny: permissionDecision === "deny", output: { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision, permissionDecisionReason } } });
+      if ("deny" in g) {
+        permit(job.task.id, { agent: agentName(agents.find((a) => a.id === input.agent_id), agents), tool: input.tool_name!, what: what(input.tool_name!, input.tool_input), behavior: "deny", by: "rule", reason: g.deny });
+        return out("deny", `stili ปฏิเสธ: ${g.deny}`);
+      }
+      planned(job.task, g.plan);
+      return out("allow");
+    },
+    rule: async (sid, input, agent) => {
+      const job = boardJob(sid);
+      if (!job) return null;
+      const tool = String(input.tool_name);
+      const name = agentName(agent, terminals.agents(sid));
+      const p = store.project(job.task.projectId)!;
+      const ctx = { root: job.root, canEdit: true, place: job.task.place, uploads: join(store.stiliDir(p), "uploads") };
+      const r = await assess({ tool, input: input.tool_input, ctx, title: job.task.title, agent: name }, opts.deps?.judge);
+      const record = { agent: name, tool, what: what(tool, input.tool_input), reason: r.reason };
+      if (r.behavior !== "ask") permit(job.task.id, { ...record, behavior: r.behavior, by: r.by });
+      return { ...r, answered: (allow) => permit(job.task.id, { ...record, behavior: allow ? "allow" : "deny", by: "you" }) };
     },
     prompted: (sid, text) => {
       if (cliTasks(sid, "running").some((t) => !t.adopted)) return;
@@ -114,6 +142,59 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     ...old.filter((s) => !list.some((a) => a.id === s.id)),
     ...list.map((a) => ({ id: a.id, title: a.title, accept: "", instructions: "", after: [], status: a.status, attempts: 0, isolated: false, report: a.report })),
   ];
+  /** งานจากบอร์ดที่ session นี้กำลังทำ งานที่ผู้ใช้พิมพ์เองไม่นับ */
+  function boardJob(sid: string): Job | undefined {
+    const task = cliTasks(sid, "running").find((t) => !t.adopted);
+    const root = task && (task.ws?.dir ?? store.project(task.projectId)?.path);
+    return task && root ? { task, root, orchestrate: !!task.orchestrated && !task.syncing } : undefined;
+  }
+  /** ชื่อสั้นของ agent ในรายการสิทธิ์ เช่น w1/coder */
+  function agentName(a: Sub | undefined, all: Sub[]): string {
+    if (!a) return "Orchestrator";
+    const short = a.type.replace(/^stili:/, "") || a.title;
+    const parent = all.find((x) => x.id === a.parent);
+    if (parent) return `${stepOf(parent.title)}/${short}`;
+    return a.type === WORKER ? stepOf(a.title) : a.type === REVIEWER ? a.title : short;
+  }
+  function permit(taskId: string, entry: Omit<store.Permit, "id" | "at">) {
+    const t = store.findTask(taskId);
+    if (!t) return;
+    store.updateTask(taskId, { permissions: [...(t.permissions ?? []), { id: store.newId(), at: Date.now(), ...entry }].slice(-100) });
+    changed();
+  }
+  /** แผนของ Orchestrator กลายเป็นงานย่อยบนการ์ด งานเดิมที่ id และชื่อตรงกันคงสถานะ */
+  function planned(t: store.Task, plan: { checks: string[]; tasks: { id: string; title: string; accept: string; instructions: string; after: string[]; role: string; model: string }[] }) {
+    const steps: store.Step[] = plan.tasks.map((x) => {
+      const old = t.steps?.find((s) => s.id === x.id && s.title === x.title);
+      return old ?? { id: x.id, title: x.title, accept: x.accept, instructions: x.instructions, after: x.after, role: x.role, status: "todo", attempts: 0, isolated: false };
+    });
+    const base = teams.autoTeam();
+    const team = { ...t.team, name: base.name, members: [...base.members, ...plan.tasks.map((x) => teams.worker(x.id, x.title, x.role, x.model))] };
+    // แผนใหม่แทนคำสั่งตรวจเดิม ไม่อย่างนั้น Orchestrator ถอนคำสั่งที่ใส่ผิดไม่ได้
+    store.updateTask(t.id, { steps, team, checks: plan.checks });
+    changed();
+  }
+  /** สถานะงานย่อยจาก worker และผลตรวจล่าสุด */
+  const progress = (list: Sub[], old: store.Step[] = []): store.Step[] => old.map((step) => {
+    const mine = (type: string) => list.filter((a) => a.type === type && !a.parent && stepOf(a.title) === step.id);
+    const worker = mine(WORKER).at(-1);
+    const reviews = mine(REVIEWER);
+    const last = reviews.at(-1);
+    if (!worker && !last) return step;
+    const next: store.Step = { ...step, note: undefined };
+    if (worker) {
+      next.team = list.filter((a) => a.parent === worker.id).map((a) => ({ id: a.id, role: a.type.replace(/^stili:/, ""), title: a.title, status: a.status, model: a.model }));
+      next.report = worker.report ?? step.report;
+    }
+    next.attempts = reviews.filter((r) => r.status === "done" && !parseReview(r.report ?? "")?.pass).length;
+    if (worker?.status === "doing") return { ...next, status: "doing", note: worker.activity === "รอทีมย่อย" ? worker.activity : undefined };
+    // ผลตรวจก่อน worker รอบล่าสุดใช้ไม่ได้แล้ว
+    if (!last || (worker && last.seq < worker.seq)) return { ...next, status: "doing", note: "รอตรวจ" };
+    if (last.status === "doing") return { ...next, status: "doing", note: "กำลังตรวจ" };
+    const verdict = parseReview(last.report ?? "");
+    return verdict?.pass ? { ...next, status: "done" } : { ...next, status: "failed", note: verdict?.reason || "ผู้ตรวจไม่ได้ให้ผล" };
+  });
+
   /** หยุด claude ใน terminal จริง และงานย่อยที่ค้างบนการ์ด */
   function stopTerminal(sid: string) {
     terminals.interrupt(sid);
@@ -146,9 +227,11 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       // ระหว่างเตรียมโฟลเดอร์ การ์ดอาจถูกลากออกไปแล้ว
       if (now?.status !== "queued" || now.session !== sid) return;
       now.ws = ws;
+      // session ที่ยังไม่ reload plugin ใช้คำสั่งงานแบบเดิม
+      now.orchestrated = terminals.orchestrates(sid);
       terminals.reset(sid);
       if (terminals.push(sid, now.followup ? cli.again(p, now, now.followup.text) : cli.brief(p, now))) {
-        store.updateTask(t.id, { status: "running", ws, round: 0, reason: undefined, followup: undefined, startNow: false, manual: false, awaiting: undefined, ...(now.followup ? {} : { steps: undefined }) });
+        store.updateTask(t.id, { orchestrated: now.orchestrated, status: "running", ws, round: 0, reason: undefined, followup: undefined, startNow: false, manual: false, awaiting: undefined, ...(now.followup ? {} : { steps: undefined }) });
         changed();
       }
     } catch (e) {
@@ -367,7 +450,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       const mine = sessions.filter((s) => (p.git === false ? s.cwd === p.path || s.cwd.startsWith(`${p.path}/`) : store.repoRoot(s.cwd) === p.path));
       return { ...p, keepUp: p.keepUp !== false, autoPick: p.autoPick !== false, sessions: mine.length, busy: mine.some((s) => s.status === "busy") };
     }),
-    settings: { teamSize: store.teamSize() },
+    settings: { teamSize: store.teamSize(), permissionModel: store.config().permissionModel },
     teams: teams.teams(),
     roles: teams.ROLES,
     tasks: projects.flatMap((p) => keyed(p)).map((t) => ({ ...t, pr: t.status === "pr" ? prs.get(t.id) : undefined })).sort(queueOrder),
@@ -534,6 +617,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     }
     if (path === "/api/settings") {
       if ("teamSize" in body) store.saveConfig({ teamSize: store.teamSize(body.teamSize) });
+      if ("permissionModel" in body && (MODELS as readonly string[]).includes(String(body.permissionModel))) store.saveConfig({ permissionModel: String(body.permissionModel) });
       if ("autoPick" in body) store.setAutoPick(String(body.projectId), !!body.autoPick);
       if ("keepUp" in body) store.setKeepUp(String(body.projectId), !!body.keepUp);
       tick();

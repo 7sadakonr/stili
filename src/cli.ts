@@ -1,11 +1,12 @@
 // งานที่ claude ใน terminal ทำ: มันเป็น Orchestrator และแตก subagent ให้คุณดู ส่วน stili ตรวจ commit และเปิด PR
 import { openFound } from "./cards";
+import { PLAN_FORMAT, planPath, REVIEWER, WORKER } from "./gate";
 import * as git from "./git";
 import { blockedCommand } from "./guard";
 import { extras } from "./prompts";
 import { runShell, type Deps } from "./runner";
 import * as store from "./store";
-import { parseVerdict } from "./verdict";
+import { parseVerdict, WORKER_ROLES } from "./verdict";
 
 const MAX_CHECKS = 3;
 
@@ -19,6 +20,19 @@ const where = (ws: store.Workspace | undefined) => (ws?.branch
   ? `ทำงานทั้งหมดในโฟลเดอร์ ${ws.dir} เท่านั้น (git worktree ของงานนี้ branch ${ws.branch}) ใช้ path เต็ม และ cd เข้าโฟลเดอร์นี้ก่อนรันคำสั่ง ห้ามแก้ไฟล์ในโฟลเดอร์อื่น ห้าม push หรือเปิด PR เอง stili ทำให้`
   : "ทำในโฟลเดอร์จริงของผู้ใช้ ห้าม commit, push หรือเปิด PR");
 
+/** วิธีทำแบบ Orchestrator กฎเหล่านี้ hook บังคับจริง (ดู gate.ts) */
+const orchestrate = (root: string) => `- คุณคือ Orchestrator: อ่านโค้ด แบ่งงาน คุมงาน และสรุป ห้ามแก้ไฟล์เอง
+- ก่อนอื่นเขียนแผนด้วย Write ลง ${planPath(root)} เป็น JSON ล้วน:
+${PLAN_FORMAT}
+  checks คือคำสั่งตรวจที่ stili จะรันซ้ำตอนปิดงาน ใส่เฉพาะที่โปรเจกต์นี้มีจริงหรืองานนี้จะสร้างให้มี ไม่มีใส่ [] เปลี่ยนใจให้เขียนแผนใหม่
+  role คือ ${WORKER_ROLES.join(", ")} model คือ haiku (งานง่าย), sonnet (ทั่วไป), opus (งานยาก) งานที่แก้ไฟล์เดียวกันต้องต่อคิวด้วย after
+- สร้าง worker หนึ่งตัวต่อหนึ่งงานย่อยด้วย Agent tool: subagent_type "${WORKER}", model ตามแผน, description "w1 <ชื่องาน>" ใส่ instructions, accept และ path เต็มของโฟลเดอร์งานในคำสั่ง พร้อมกันไม่เกิน ${store.teamSize()} ตัว worker แตกทีมย่อยเองได้ถ้างานใหญ่
+- worker เสร็จแล้วให้ตรวจด้วย subagent_type "${REVIEWER}", description "ตรวจ w1" บอก accept และ path ไม่ผ่านให้สร้าง worker w1 ใหม่แก้ตามเหตุผล ไม่ผ่าน 3 ครั้งให้ escalate
+- ปิดงานได้ต่อเมื่อทุกงานย่อยผ่านการตรวจแล้ว ห้ามใช้ agent ชนิดอื่นหรือ teammate`;
+
+const loose = () => `- คุณคือ Orchestrator: อ่านโค้ด แบ่งงาน แล้วใช้ Agent tool สร้าง subagent ทำแต่ละส่วน พร้อมกันไม่เกิน ${store.teamSize()} ตัว ตั้ง description ว่า "ลูกทีม 1: <งาน>" ห้ามให้สองตัวแก้ไฟล์เดียวกัน และบอก path เต็มของโฟลเดอร์งานในคำสั่งของทุกตัว
+- ทำครบแล้วใช้ subagent อีกตัว description "ผู้ตรวจ" ตรวจเทียบกับคำสั่งงานโดยรันและอ่านผลจริง ไม่ผ่านให้แก้`;
+
 /** ข้อความแรกที่ส่งเข้า terminal */
 export function brief(p: store.Project, t: store.Task): string {
   if (t.adopted) return t.body;
@@ -28,8 +42,7 @@ ${t.body}${extras(t)}
 
 # วิธีทำ
 - ${where(t.ws)}
-- คุณคือ Orchestrator: อ่านโค้ด แบ่งงาน แล้วใช้ Agent tool สร้าง subagent ทำแต่ละส่วน พร้อมกันไม่เกิน ${store.teamSize()} ตัว ตั้ง description ว่า "ลูกทีม 1: <งาน>" ห้ามให้สองตัวแก้ไฟล์เดียวกัน และบอก path เต็มของโฟลเดอร์งานในคำสั่งของทุกตัว
-- ทำครบแล้วใช้ subagent อีกตัว description "ผู้ตรวจ" ตรวจเทียบกับคำสั่งงานโดยรันและอ่านผลจริง ไม่ผ่านให้แก้
+${t.orchestrated ? orchestrate(t.ws?.dir ?? p.path) : loose()}
 - เรื่องที่เดาได้ให้เดาแล้วบอกใน summary
 
 ${ending}`;
@@ -72,6 +85,17 @@ export async function settle(ctx: Context, task: store.Task, last: string): Prom
   if (v?.action !== "done") {
     move({ summary: summary(last) });
     return stuck("claude จบรอบโดยยังไม่สรุปงาน ดูคำตอบล่าสุดแล้วส่งข้อความต่อ หรือคุยต่อใน terminal", "cli");
+  }
+  const now = store.findTask(task.id);
+  if (now?.orchestrated && !now.syncing) {
+    const left = now.steps?.filter((s) => s.status !== "done") ?? [];
+    if (!now.steps?.length || left.length) {
+      const reason = now.steps?.length ? `งานย่อยที่ยังไม่ผ่านการตรวจ: ${left.map((s) => `${s.id} ${s.title}`).join(", ")}` : "ยังไม่มีแผนและยังไม่มี worker";
+      const round = task.round + 1;
+      if (round >= MAX_CHECKS) return stuck(reason, "cli");
+      if (move({ status: "running", round, awaiting: undefined })) ctx.say(sid!, again(p, task, `ยังปิดงานไม่ได้ ${reason} ให้ worker ทำและ ${REVIEWER} ตรวจให้ครบก่อน`));
+      return;
+    }
   }
   try {
     const results: string[] = [];

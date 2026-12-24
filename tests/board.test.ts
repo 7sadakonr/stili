@@ -141,7 +141,7 @@ test("team size limits how many workers run together", async () => {
   });
   try {
     await api("/api/settings", { teamSize: 2 });
-    expect((await api("/api/state")).data.settings).toEqual({ teamSize: 2 });
+    expect((await api("/api/state")).data.settings).toEqual({ teamSize: 2, permissionModel: "haiku" });
     const t = (await api("/api/tasks", { projectId: p.id, title: "สี่งาน" })).data;
     await until(() => release.length === 2);
     await Bun.sleep(100);
