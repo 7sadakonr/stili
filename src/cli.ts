@@ -28,13 +28,14 @@ const orchestrate = (root: string) => `- คุณคือ Orchestrator: อ่
 - ก่อนอื่นเขียนแผนด้วย Write ลง ${planPath(root)} เป็น JSON ล้วน:
 ${PLAN_FORMAT}
   checks คือคำสั่งตรวจที่ stili จะรันซ้ำตอนปิดงาน ใส่เฉพาะที่โปรเจกต์นี้มีจริงหรืองานนี้จะสร้างให้มี ไม่มีใส่ [] เปลี่ยนใจให้เขียนแผนใหม่
-  role คือ ${WORKER_ROLES.join(", ")} model คือ haiku (งานง่าย), sonnet (ทั่วไป), opus (งานยาก) งานที่แก้ไฟล์เดียวกันต้องต่อคิวด้วย after
+  คุณคิดและวางแผน worker ลงมือตามแผน: อ่านโค้ดจริงและตัดสินใจเรื่องการออกแบบให้จบก่อน instructions ต้องบอกไฟล์ พฤติกรรมที่ต้องการ กรณีขอบ สิ่งที่ห้ามแตะ และวิธีตรวจ
+  role คือ ${WORKER_ROLES.join(", ")} model ใส่ "${store.config().workerModel}" ทุกงาน งานยากให้แตกเป็นขั้นที่ชัดเจน งานที่แก้ไฟล์เดียวกันต้องต่อคิวด้วย after
 - สร้าง worker หนึ่งตัวต่อหนึ่งงานย่อยด้วย Agent tool: subagent_type "${WORKER}", model ตามแผน, description "w1 <ชื่องาน>" ใส่ instructions, accept และ path เต็มของโฟลเดอร์งานในคำสั่ง พร้อมกันไม่เกิน ${store.teamSize()} ตัว worker แตกทีมย่อยเองได้ถ้างานใหญ่
-- worker เสร็จแล้วให้ตรวจด้วย subagent_type "${REVIEWER}", description "ตรวจ w1" บอก accept และ path ไม่ผ่านให้สร้าง worker w1 ใหม่แก้ตามเหตุผล ไม่ผ่าน 3 ครั้งให้ escalate
+- worker เสร็จแล้วให้ตรวจด้วย subagent_type "${REVIEWER}", model "${store.config().reviewerModel}", description "ตรวจ w1" บอก accept และ path ไม่ผ่านให้สร้าง worker w1 ใหม่แก้ตามเหตุผล ไม่ผ่าน 3 ครั้งให้ escalate
 - ปิดงานได้ต่อเมื่อทุกงานย่อยผ่านการตรวจแล้ว ห้ามใช้ agent ชนิดอื่นหรือ teammate`;
 
-const loose = () => `- คุณคือ Orchestrator: อ่านโค้ด แบ่งงาน แล้วใช้ Agent tool สร้าง subagent ทำแต่ละส่วน พร้อมกันไม่เกิน ${store.teamSize()} ตัว ตั้ง description ว่า "ลูกทีม 1: <งาน>" ห้ามให้สองตัวแก้ไฟล์เดียวกัน และบอก path เต็มของโฟลเดอร์งานในคำสั่งของทุกตัว
-- ทำครบแล้วใช้ subagent อีกตัว description "ผู้ตรวจ" ตรวจเทียบกับคำสั่งงานโดยรันและอ่านผลจริง ไม่ผ่านให้แก้`;
+const loose = () => `- คุณคือ Orchestrator: อ่านโค้ด แบ่งงาน แล้วใช้ Agent tool สร้าง subagent ทำแต่ละส่วน พร้อมกันไม่เกิน ${store.teamSize()} ตัว ตั้ง parameter model ของ Agent tool เป็น "${store.config().workerModel}" ตั้ง description ว่า "ลูกทีม 1: <งาน>" ห้ามให้สองตัวแก้ไฟล์เดียวกัน และบอก path เต็มของโฟลเดอร์งานในคำสั่งของทุกตัว
+- ทำครบแล้วใช้ subagent อีกตัว description "ผู้ตรวจ" ตั้ง parameter model เป็น "${store.config().reviewerModel}" ตรวจเทียบกับคำสั่งงานโดยรันและอ่านผลจริง ไม่ผ่านให้แก้`;
 
 /** ข้อความแรกที่ส่งเข้า terminal */
 export function brief(p: store.Project, t: store.Task): string {

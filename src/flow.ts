@@ -149,7 +149,8 @@ export class Flow extends Run {
     const ids = new Map(v.tasks.map((t, i) => [t.id, `w${start + i + 1}`]));
     // ระหว่างแก้ conflict ของ PR ต้องทำในโฟลเดอร์ที่ merge ค้างอยู่
     const isolated = this.task.place === "worktree" && v.tasks.length > 1 && !this.task.syncing;
-    const added = v.tasks.map((t) => worker(ids.get(t.id)!, `${ids.get(t.id)} ${t.role}`, t.role, t.model));
+    const model = store.config().workerModel;
+    const added = v.tasks.map((t) => worker(ids.get(t.id)!, `${ids.get(t.id)} ${t.role}`, t.role, model));
     this.update({
       team: { ...this.task.team, members: [...this.members, ...added] },
       steps: [...this.steps, ...v.tasks.map((t): Step => ({
@@ -159,7 +160,7 @@ export class Flow extends Run {
       checks: v.checks.length ? v.checks : this.task.checks ?? [],
       setup: v.setup || this.task.setup,
     });
-    this.note(`แบ่งงาน ${v.tasks.length} ชิ้น: ${v.tasks.map((t) => `${t.title} (${t.model})`).join(", ")}`);
+    this.note(`แบ่งงาน ${v.tasks.length} ชิ้น (${model}): ${v.tasks.map((t) => t.title).join(", ")}`);
     await this.setup(this.ws!.dir);
     if (isolated && !this.task.baseline) {
       const baseline: string[] = [];

@@ -112,6 +112,7 @@ stili สร้าง worktree stili/<id> → ปลุก claude ใน termina
 - บอร์ดแสดง Orchestrator, worker และทีมย่อยเป็นแถวบนการ์ด พร้อม model แผงขวาแสดงรายงานและการตัดสินสิทธิ์
 - Orchestrator ใช้ model ที่ terminal นั้นตั้งอยู่ (`/model`) บอร์ดเปลี่ยนให้ไม่ได้
 - subagent ทุกตัวใช้ worktree เดียวกัน
+- subagent ลูกทีมถูกสั่งให้ใช้ `workerModel` (ผู้ตรวจใช้ `reviewerModel`) ส่วน Orchestrator ใช้ model ที่คุณเปิดไว้ใน terminal
 - session ที่เปิดก่อนติดตั้งต้องสั่ง `/reload-plugins` แล้วพิมพ์หนึ่งครั้ง หรือเปิดใหม่ session ที่ยังใช้ plugin รุ่นเก่าได้คำสั่งงานแบบเดิมที่ไม่มีกฎข้างบน
 
 ### PR ที่เปิดค้างและการชนกัน
@@ -140,8 +141,8 @@ commit และ PR ที่ผ่าน stili ไม่มี `Co-Authored-By:
 ### ทีมที่ AI จัด
 
 ```
-Orchestrator (opus) อ่านโค้ด → แบ่งงานย่อย เลือก model ให้ลูกทีม
-  → ลูกทีมทำใน worktree ของตัวเอง (พร้อมกันได้ 1–8 คน ตั้งที่ sidebar ค่าเริ่มต้น 3) → คำสั่งตรวจ + Reviewer
+Orchestrator (opus) อ่านโค้ดและวางแผน → แบ่งงานย่อย
+  → ลูกทีม (sonnet) ทำใน worktree ของตัวเอง (พร้อมกันได้ 1–8 คน ตั้งที่ sidebar ค่าเริ่มต้น 3) → คำสั่งตรวจ + Reviewer
   → รวมเข้า branch ของงาน → ตรวจรวม → PR เดียว → คุณ merge
 ```
 
@@ -150,7 +151,7 @@ Orchestrator (opus) อ่านโค้ด → แบ่งงานย่อ�
 - ข้อมูลไม่พอ Orchestrator ถามกลับ ตอบในช่องข้อความของการ์ด
 - ไฟล์ `.env*` ที่ gitignore อยู่ถูกคัดลอกเข้า worktree ให้ agent อ่านได้ ไม่ถูก commit
 - โปรเจกต์ไม่มี remote จะไม่เปิด PR งานรออยู่ในรีวิวพร้อมชื่อ branch
-- ใช้ opus กับ worker หลายตัว จึงถึง limit เร็ว เปลี่ยนได้ด้วย `advisorModel` และ `reviewerModel`
+- Orchestrator ใช้ opus ลูกทีมและ Reviewer ใช้ sonnet เปลี่ยนได้ด้วย `advisorModel`, `workerModel` และ `reviewerModel` ลูกทีมหลายตัวพร้อมกันยังทำให้ถึง limit เร็วขึ้น
 
 ## ทีมที่กำหนดเอง
 
@@ -199,7 +200,7 @@ session ที่เชื่อมแล้ว (โหลด plugin นี้�
 `~/.stili/config.json` (ใส่เฉพาะค่าที่จะเปลี่ยน)
 
 ```json
-{ "maxTasks": 4, "compact": 400000, "autoStart": true, "advisorModel": "opus", "reviewerModel": "sonnet", "teamSize": 3, "summarizerModel": "haiku", "claudeConfigDir": "~/.claude-2", "run": "tabs" }
+{ "maxTasks": 4, "compact": 400000, "autoStart": true, "advisorModel": "opus", "workerModel": "sonnet", "reviewerModel": "sonnet", "teamSize": 3, "summarizerModel": "haiku", "claudeConfigDir": "~/.claude-2", "run": "tabs" }
 ```
 
 `claudeConfigDir` ล็อก stili ไว้ที่บัญชีเดียว: `"default"` คือ claude ธรรมดา (`~/.claude`) หรือใส่ path ของบัญชีอื่น เมื่อตั้งแล้ว agent ใช้บัญชีนั้น บอร์ดเห็นและส่งงานเข้าเฉพาะ terminal ของบัญชีนั้น และ hook จากบัญชีอื่นถูกเมิน ถ้าไม่ตั้ง agent ใช้ `CLAUDE_CONFIG_DIR` ของเทอร์มินัลที่เปิด server และบอร์ดเห็นทุกบัญชี ส่วนทีมเก็บที่ `~/.stili/teams.json`

@@ -102,6 +102,8 @@ export interface Config {
   maxTasks: number; compact: number; summarizerModel: string;
   claudeConfigDir?: string;
   advisorModel: string;
+  /** model ของลูกทีมที่ Orchestrator สร้าง */
+  workerModel: string;
   reviewerModel: string;
   /** ลูกทีมที่ทำพร้อมกันได้ต่อหนึ่งงาน */
   teamSize: number;
@@ -135,7 +137,7 @@ export function writeJson(file: string, value: unknown) {
   renameSync(tmp, file);
 }
 
-const DEFAULTS: Config = { maxTasks: 4, compact: 400_000, summarizerModel: "haiku", advisorModel: "opus", reviewerModel: "sonnet", teamSize: 3, permissionModel: "haiku", run: "auto", configDirs: [""], autoStart: true };
+const DEFAULTS: Config = { maxTasks: 4, compact: 400_000, summarizerModel: "haiku", advisorModel: "opus", workerModel: "sonnet", reviewerModel: "sonnet", teamSize: 3, permissionModel: "haiku", run: "auto", configDirs: [""], autoStart: true };
 export function config(): Config {
   return { ...DEFAULTS, ...readJson<Partial<Config>>(join(home(), "config.json"), {}) };
 }

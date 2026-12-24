@@ -305,6 +305,7 @@ test("a new task goes to an idle CLI, waits for its subagents, checks, then open
     await t.add();
     const message = (await woken).message as string;
     expect(message).toContain("Orchestrator");
+    expect(message).toContain('ตั้ง parameter model ของ Agent tool เป็น "sonnet"');
     expect(message).toContain(t.task().ws!.dir);
     expect(t.task()).toMatchObject({ status: "running", session: "cli1", routed: true });
     expect(t.task().team.name).toBe("AI จัดทีม");
