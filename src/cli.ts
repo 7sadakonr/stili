@@ -1,6 +1,7 @@
 // งานที่ claude ใน terminal ทำ: มันเป็น Orchestrator และแตก subagent ให้คุณดู ส่วน stili ตรวจ commit และเปิด PR
 import { openCard, openFound } from "./cards";
 import { PLAN_FORMAT, planPath, REVIEWER, WORKER } from "./gate";
+import { settleCard } from "./batch";
 import * as git from "./git";
 import { blockedCommand } from "./guard";
 import { extras, GOAL, INTERVIEW, WAIT, WAIT_RULE } from "./prompts";
@@ -164,7 +165,8 @@ export async function settle(ctx: Context, task: store.Task, last: string): Prom
     }
     const done = { syncing: false, summary: summary(v.summary), results, checks, awaiting: undefined, reason: undefined };
     let patch: Partial<store.Task> = { ...done, status: "done" };
-    if (ws?.branch) {
+    const batched = !!ws?.branch && !task.prUrl && store.batching(p);
+    if (ws?.branch && !batched) {
       if (!(await git.commit(ws, v.title, v.summary))) patch.reason = "ไม่มีอะไรต้อง merge อ่านคำตอบแล้วกดปิดงาน";
       else if (task.prUrl || (await git.hasRemote(ws.dir))) {
         const body = [
@@ -175,6 +177,11 @@ export async function settle(ctx: Context, task: store.Task, last: string): Prom
         if (!still()) return;
         patch = { ...done, status: "pr", prUrl: await (ctx.deps.openPr ?? git.openPr)(ws, task, v.title, body) };
       }
+    }
+    if (batched) {
+      const body = `## ทำอะไร\n${v.summary}\n\n## ความเสี่ยง\n${v.risk ?? "ไม่ได้ระบุ"}`;
+      if (!still()) return;
+      patch = { ...done, ...(await settleCard(p, task, ws!, v.title, body)) };
     }
     if (!move(patch)) return;
     openFound(p, task, v.found);

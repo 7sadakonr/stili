@@ -3,6 +3,7 @@ import { join } from "node:path";
 import * as cli from "./cli";
 import * as context from "./context";
 import { Flow } from "./flow";
+import * as batch from "./batch";
 import * as git from "./git";
 import { gate, REVIEWER, stepOf, WORKER, type Job } from "./gate";
 import { assess, what } from "./permission";
@@ -21,7 +22,7 @@ const FILES: Record<string, string> = { "/": "index.html", "/app.js": "app.js", 
 
 interface Live { run: Run; fresh: any[]; history: any[]; summarizing: boolean; finished: Promise<void> }
 
-export function createServer(opts: { port: number; token: string; deps?: Partial<Deps>; list?: ConstructorParameters<typeof Terminals>[0]["list"]; wakeHoldMs?: number; pickDelayMs?: number }) {
+export function createServer(opts: { port: number; token: string; deps?: Partial<Deps>; list?: ConstructorParameters<typeof Terminals>[0]["list"]; wakeHoldMs?: number; pickDelayMs?: number; sweepMs?: number }) {
   const live = new Map<string, Live>();
   const clients = new Set<ReadableStreamDefaultController>();
 
@@ -338,7 +339,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       if (p.autoPick === false) continue;
       const list = store.tasks(p);
       if (list.some((t) => ((t.status === "queued" && !t.wait) || t.status === "running") && !t.adopted)) continue;
-      const closed = new Set(list.filter((t) => t.status === "closed").map((t) => t.id));
+      const closed = new Set(list.filter((t) => batch.satisfied(p, t)).map((t) => t.id));
       const next = list
         .filter((t) => t.status === "backlog" && !t.hold && !t.session && (t.blockedBy ?? []).every((b) => closed.has(b))
           && Date.now() - (t.backlogAt ?? t.createdAt) >= delay)
@@ -350,10 +351,11 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
   }
 
   function tick() {
+    for (const p of store.projects()) if (store.batching(p)) void collect(p).catch((e) => console.error(`รวมงานของ ${p.name} ไม่สำเร็จ: ${e.message}`));
     pick();
     const max = store.config().maxTasks;
     const all = store.allTasks();
-    const finished = new Set(all.filter((t) => t.status === "closed").map((t) => t.id));
+    const finished = new Set(store.projects().flatMap((p) => store.tasks(p).filter((t) => batch.satisfied(p, t)).map((t) => t.id)));
     const ready = all.filter((t) => t.status === "queued" && !(t.waitUntil! > Date.now()) && (t.blockedBy ?? []).every((b) => finished.has(b)));
     const open = new Set(terminals.view().map((s) => s.sessionId));
     // การ์ดที่กำลังรวม branch หลักอยู่ รอให้จบก่อนใช้ worktree
@@ -403,6 +405,60 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       ...moved, status: "queued", ws: out.ws, syncedBase: out.base, syncing: true, round: 0,
       reason: undefined, awaiting: undefined, hold: false,
     });
+  }
+
+  const collecting = new Set<string>();
+  /** รวมการ์ดที่รออยู่เข้า branch รวมทีละใบ แล้วเปิด PR เดียวเมื่อไม่มีงานเหลือ */
+  async function collect(p: store.Project) {
+    if (collecting.has(p.id)) return;
+    collecting.add(p.id);
+    try {
+      for (const t of keyed(p).filter(batch.pending)) {
+        if (live.has(t.id) || updating.has(t.id)) continue;
+        const still = () => { const now = store.findTask(t.id); return !!now && batch.pending(now) && !live.has(t.id); };
+        updating.add(t.id);
+        try {
+          const out = await batch.integrate(p, store.findTask(t.id)!, still);
+          if (!still() || out.kind === "same") continue;
+          if (out.kind === "batched") {
+            const round = store.project(p.id)!.batch!;
+            store.updateTask(t.id, { status: "pr", ws: out.ws, syncing: false, reason: undefined, batchFixes: undefined, batched: { id: round.id, commit: out.commit } });
+            store.setBatch(p.id, { ...round, error: undefined });
+          } else if (out.kind === "fix" && (t.batchFixes ?? 0) < 3) {
+            store.updateTask(t.id, { batchFixes: (t.batchFixes ?? 0) + 1, handoff: undefined });
+            requestFix(store.findTask(t.id)!, out);
+          } else store.updateTask(t.id, { status: "escalated", handoff: undefined, reason: out.kind === "fix" ? `รวมเข้า branch รวมไม่สำเร็จหลังแก้ 3 ครั้ง\n${out.text}` : out.reason });
+        } catch (e) {
+          if (still()) store.updateTask(t.id, { status: "escalated", handoff: undefined, reason: `รวมเข้า branch รวมไม่สำเร็จ: ${(e as Error).message}` });
+        } finally {
+          updating.delete(t.id);
+        }
+        changed();
+      }
+      const round = store.project(p.id)?.batch;
+      if (round && !round.error && idle(p, round) && (await git.rev(p.path, `refs/heads/${round.branch}`)) !== round.pushed) await publishBatch(p);
+    } finally {
+      collecting.delete(p.id);
+    }
+  }
+
+  /** ไม่มีงานที่กำลังจะเข้ารอบนี้แล้ว */
+  function idle(p: store.Project, round: store.Batch) {
+    const auto = store.project(p.id)!.autoPick !== false;
+    return !!batch.joined(p, round).length && !store.tasks(p).some((t) => (!t.adopted && (t.status === "queued" || t.status === "running"))
+      || batch.pending(t) || (auto && t.status === "backlog" && !t.hold && !t.session));
+  }
+
+  async function publishBatch(p: store.Project) {
+    try {
+      await batch.publish(p, opts.deps?.openBatchPr);
+      const url = store.project(p.id)!.batch?.prUrl;
+      if (url) notify(`PR รวมพร้อมรีวิว: ${url}`);
+    } catch (e) {
+      const round = store.project(p.id)!.batch;
+      if (round) store.setBatch(p.id, { ...round, error: (e as Error).message.slice(0, 500) });
+    }
+    changed();
   }
 
   /** ตามแก้ PR ที่เปิดค้างให้เข้ากับ branch หลัก ครั้งละไม่เกินหนึ่งงานแก้ต่อโปรเจกต์ */
@@ -462,7 +518,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
         const open = new Set(terminals.view().map((s) => s.sessionId));
         for (const t of orphans()) if (!open.has(t.session!)) finishAdopted(t, "", GONE);
       }
-      const waiting = (t: store.Task) => t.status === "pr" || t.status === "done" || (t.status === "escalated" && !!t.prUrl);
+      const waiting = (t: store.Task) => !t.batched && !batch.pending(t) && (t.status === "pr" || t.status === "done" || (t.status === "escalated" && !!t.prUrl));
       for (const t of store.allTasks().filter((t) => waiting(t) && t.place === "worktree" && !t.manual)) {
         const project = store.project(t.projectId);
         if (!project || live.has(t.id)) continue;
@@ -471,6 +527,12 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
         if (state === "open" || store.findTask(t.id)?.status !== t.status) continue;
         store.updateTask(t.id, state === "merged" ? { status: "closed", reason: undefined, syncing: false } : { status: "stopped", reason: "PR ถูกปิดโดยไม่ merge" });
         changed();
+      }
+      for (const p of store.projects()) {
+        const url = store.openBatch(p)?.prUrl;
+        if (!url) continue;
+        const state = await (opts.deps?.merged ?? git.merged)(p, { prUrl: url } as store.Task).catch(() => "open" as const);
+        if (state !== "open") { await batch.close(p, state); changed(); }
       }
       for (const p of store.projects()) await keepUp(p).catch((e) => console.error(`ตาม PR ของ ${p.name} ไม่สำเร็จ: ${e.message}`));
       tick();
@@ -484,7 +546,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     setInterval(() => live.forEach(refreshSummary), 30_000),
     // งานที่ส่งเข้า terminal ต้องตามสถานะแม้ไม่มีใครเปิดหน้าเว็บ และมีงานรอหรือกำลังทำ ต้องรู้ว่า terminal ไหนว่างแม้ไม่มีใครเปิดหน้าเว็บ
     setInterval(() => (clients.size || store.allTasks().some((t) => ["queued", "running", "backlog"].includes(t.status))) && terminals.refresh(), 3000),
-    setInterval(sweep, 60_000),
+    setInterval(sweep, opts.sweepMs ?? 60_000),
   ];
 
   const state = () => {
@@ -493,12 +555,15 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     return {
     projects: projects.map((p) => {
       const mine = sessions.filter((s) => (p.git === false ? s.cwd === p.path || s.cwd.startsWith(`${p.path}/`) : store.repoRoot(s.cwd) === p.path));
-      return { ...p, keepUp: p.keepUp !== false, autoPick: p.autoPick !== false, sessions: mine.length, busy: mine.some((s) => s.status === "busy") };
+      return { ...p, batching: store.batching(p), keepUp: p.keepUp !== false, autoPick: p.autoPick !== false, sessions: mine.length, busy: mine.some((s) => s.status === "busy") };
     }),
     settings: { teamSize: store.teamSize(), permissionModel: store.config().permissionModel, run: store.config().run },
     teams: teams.teams(),
     roles: teams.ROLES,
-    tasks: projects.flatMap((p) => keyed(p)).map((t) => ({ ...t, pr: t.status === "pr" ? prs.get(t.id) : undefined })).sort(queueOrder),
+    tasks: projects.flatMap((p) => keyed(p).map((t) => ({
+      ...t, pr: t.status === "pr" && !t.batched ? prs.get(t.id) : undefined, satisfied: batch.satisfied(p, t), pending: batch.pending(t),
+      batchPr: t.batched && t.batched.id === p.batch?.id ? p.batch?.prUrl : undefined,
+    }))).sort(queueOrder),
     running: Object.fromEntries([...live].map(([id, l]) => [id, { agents: l.run.states(), questions: l.run.questions }])),
     terminals: {
       sessions: sessions.map((s) => {
@@ -534,7 +599,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     // claude ใน terminal กำลังทำอยู่แล้ว ลากกลับเข้าคิวไม่ต้องหยุดแล้วส่งซ้ำ
     const same = column(task.status) === to || (!!task.session && task.status === "running" && to === "queued");
     if (to === "running" && !same) {
-      const closed = new Set(store.tasks(p).filter((t) => t.status === "closed").map((t) => t.id));
+      const closed = new Set(store.tasks(p).filter((t) => batch.satisfied(p, t)).map((t) => t.id));
       const waiting = (task.blockedBy ?? []).filter((b) => !closed.has(b)).map((b) => store.tasks(p).find((t) => t.id === b)).filter(Boolean);
       if (waiting.length) return json({ error: `ต้องรอ ${waiting.map((t) => store.taskKey(p, t!)).join(", ")} เสร็จก่อน` }, 409);
     }
@@ -614,6 +679,15 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     }
     if (path === "/api/term/answer")
       return terminals.answer(String(body.id), body) ? json({ ok: true }) : json({ error: "คำถามนี้ปิดแล้ว" }, 404);
+    if (path === "/api/batch/publish") {
+      const p = store.project(String(body.projectId));
+      if (!p?.batch || !batch.joined(p, p.batch).length) return json({ error: "ยังไม่มีการ์ดที่รวมแล้ว" }, 409);
+      if (collecting.has(p.id)) return json({ error: "กำลังรวมงานอยู่ ลองใหม่อีกครู่" }, 409);
+      collecting.add(p.id);
+      try { await publishBatch(p); } finally { collecting.delete(p.id); }
+      const error = store.project(p.id)!.batch?.error;
+      return error ? json({ error }, 409) : ok();
+    }
     if (path === "/api/projects") { store.addProject(String(body.path)); return ok(); }
     if (path === "/api/teams") { const t = teams.saveTeam(body); changed(); return json(t); }
     if (path === "/api/teams/delete") { teams.deleteTeam(String(body.id)); return ok(); }
@@ -654,6 +728,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       if ("teamSize" in body) store.saveConfig({ teamSize: store.teamSize(body.teamSize) });
       if ("permissionModel" in body && (MODELS as readonly string[]).includes(String(body.permissionModel))) store.saveConfig({ permissionModel: String(body.permissionModel) });
       if ("autoPick" in body) store.setAutoPick(String(body.projectId), !!body.autoPick);
+      if ("batching" in body) store.setBatching(String(body.projectId), !!body.batching);
       if ("keepUp" in body) store.setKeepUp(String(body.projectId), !!body.keepUp);
       tick();
       return ok();
@@ -754,6 +829,11 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       if (run || !p) return json({ error: "งานกำลังรัน" }, 409);
       if (task.place !== "worktree" || !task.ws?.branch) return json({ error: "งานนี้ไม่มี branch" }, 400);
       if (!existsSync(task.ws.dir)) return json({ error: "ไม่พบ worktree ของงาน" }, 409);
+      if (store.batching(p) && !task.prUrl) {
+        store.updateTask(task.id, { ...(await batch.settleCard(p, task, task.ws, task.title, task.summary?.result ?? task.title)), manual: false });
+        tick();
+        return ok();
+      }
       const url = await (opts.deps?.openPr ?? git.openPr)(task.ws, task, task.title, task.summary?.result ?? task.title);
       store.updateTask(task.id, { status: "pr", prUrl: url, reason: undefined });
       return ok();

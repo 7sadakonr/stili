@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -24,5 +24,11 @@ export function sandbox() {
   sh(repo, "git", "commit", "-qm", "init");
   sh(repo, "git", "remote", "add", "origin", remote);
   sh(repo, "git", "push", "-q", "origin", "main");
+  // เทสต์ส่วนใหญ่ตรวจโหมด PR แยก tests/batch เปิดโหมดรวมเอง
+  mkdirSync(process.env.STILI_HOME, { recursive: true });
+  writeFileSync(join(process.env.STILI_HOME, "config.json"), '{"batching":false}');
+  // เทสต์ส่วนใหญ่ตรวจโหมด PR แยก เทสต์ของ branch รวมเปิดเอง
+  mkdirSync(process.env.STILI_HOME, { recursive: true });
+  writeFileSync(join(process.env.STILI_HOME, "config.json"), '{"batching":false}');
   return { root, repo, remote };
 }

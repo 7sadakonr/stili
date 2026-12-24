@@ -49,6 +49,7 @@ function board(s: any, all: boolean): string {
     const mine = workers.filter((w: any) => w.projectId === p.id);
     if (!list.length && !mine.length) continue;
     out.push(`${p.name}  (คนงาน ${mine.length})`);
+    if (p.batch) out.push(`  PR รวม: ${p.batch.prUrl ?? `ยังไม่เปิด (${p.batch.branch})`}${p.batch.error ? `  — ${p.batch.error.split("\n")[0]}` : ""}`);
     for (const t of list) {
       const worker = mine.findIndex((w: any) => w.sessionId === t.session);
       const where = t.status === "running" ? (worker >= 0 ? `คนงาน ${worker + 1}` : t.session ? "terminal" : "เบื้องหลัง")

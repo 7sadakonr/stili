@@ -17,6 +17,7 @@ export function openFound(p: store.Project, from: store.Task, found: Found[] = [
   if (from.openedBy?.kind === "found") return [];
   const known = new Set(store.tasks(p).filter((t) => t.status !== "closed").map((t) => t.title));
   const fresh = found.filter((c) => !known.has(c.title) && !!known.add(c.title));
-  for (const c of fresh) openCard(p, from, c, "found");
+  // โค้ดของต้นทางอาจยังรอเข้า branch รวม งานต่อต้องรอให้เข้าก่อน
+  for (const c of fresh) openCard(p, from, c, "found", store.batching(p) ? [from.id] : undefined);
   return fresh.map((c) => c.title);
 }
