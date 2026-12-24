@@ -26,6 +26,8 @@ export interface Step {
   team?: { id: string; role: string; title: string; status: "doing" | "done"; model?: string }[];
 }
 export interface Task {
+  /** จำนวนครั้งที่ stili ลองใหม่เอง และเหตุผลที่ติดในแต่ละครั้ง */
+  retries?: number; decided?: string[];
   id: string; projectId: string; title: string; body: string; source: Source;
   /** สำเนาทีมตอนสั่งงาน แก้ทีมทีหลังไม่กระทบงานที่สั่งไปแล้ว */
   team: Team; place: Place;
@@ -105,6 +107,8 @@ export interface Task {
 /** รอบที่เปิดอยู่: การ์ดที่ผ่านตรวจเข้า branch นี้ แล้วจบด้วย PR เดียว */
 export interface Batch {
   id: string; branch: string; base: string; prUrl?: string; error?: string;
+  /** push หรือเปิด PR ไม่สำเร็จกี่ครั้ง และจะลองใหม่เมื่อไร */
+  fails?: number; retryAt?: number;
   /** sha ล่าสุดที่ push แล้ว */
   pushed?: string;
   /** การ์ดแก้เมื่อ branch หลักชนกับ branch รวม */
@@ -134,6 +138,8 @@ export interface Config {
   arctriTabs: number;
   /** งานจากบอร์ดไม่ถามสิทธิ์ บล็อกเฉพาะที่กฎห้าม */
   allowAll: boolean;
+  /** ไม่มีคนเฝ้า: ไม่รอคำตอบ และลองการ์ดที่ติดใหม่เองจนได้ PR */
+  unattended: boolean;
   /** ค่าเริ่มต้นของโปรเจกต์ที่ไม่ได้ตั้งเอง: รวมการ์ดเป็น PR เดียว */
   batching: boolean;
   /** model ของ Permission agent */
@@ -168,7 +174,7 @@ export function writeJson(file: string, value: unknown) {
   renameSync(tmp, file);
 }
 
-const DEFAULTS: Config = { maxTasks: 4, compact: 400_000, summarizerModel: "haiku", advisorModel: "opus", workerModel: "sonnet", reviewerModel: "sonnet", teamSize: 3, permissionModel: "haiku", run: "auto", arctriTabs: 2, allowAll: false, batching: true, configDirs: [""], autoStart: true };
+const DEFAULTS: Config = { maxTasks: 4, compact: 400_000, summarizerModel: "haiku", advisorModel: "opus", workerModel: "sonnet", reviewerModel: "sonnet", teamSize: 3, permissionModel: "haiku", run: "auto", arctriTabs: 2, allowAll: false, unattended: false, batching: true, configDirs: [""], autoStart: true };
 export function config(): Config {
   return { ...DEFAULTS, ...readJson<Partial<Config>>(join(home(), "config.json"), {}) };
 }

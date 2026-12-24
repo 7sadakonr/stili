@@ -23,6 +23,12 @@ const FILES: Record<string, string> = { "/": "index.html", "/app.js": "app.js", 
 
 interface Live { run: Run; fresh: any[]; history: any[]; summarizing: boolean; finished: Promise<void> }
 
+const MAX_RETRIES = 2;
+const RETRY = `ไม่มีคนเฝ้าอยู่ ห้ามถามกลับและห้ามรอใคร ให้ทำงานนี้ต่อจนจบ
+- เรื่องที่ไม่ชัด เลือกทางที่ปลอดภัยและย้อนง่าย
+- ถ้าวิธีเดิมไม่ผ่าน เปลี่ยนวิธี อย่าทำซ้ำแบบเดิม
+- สรุปงานต้องมีหัวข้อ "ตัดสินใจเอง" บอกว่าเลือกอะไรแทนผู้ใช้และเพราะอะไร`;
+
 export function createServer(opts: { port: number; token: string; deps?: Partial<Deps>; list?: ConstructorParameters<typeof Terminals>[0]["list"]; wakeHoldMs?: number; pickDelayMs?: number; sweepMs?: number; graceMs?: number; openMs?: number; greetMs?: number }) {
   const live = new Map<string, Live>();
   const clients = new Set<ReadableStreamDefaultController>();
@@ -424,13 +430,44 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     }
   }
 
+  /** การ์ดที่ติดตอนไม่มีคนเฝ้า: สั่งให้ตัดสินใจเองแล้วลองใหม่ ครบแล้วปล่อยไว้ให้คน */
+  function retry() {
+    if (!store.config().unattended) return;
+    for (const t of store.allTasks()) {
+      if (t.status !== "escalated" || t.adopted || t.manual || live.has(t.id) || updating.has(t.id) || settling.has(t.id)) continue;
+      if (t.awaiting === "plan") { void move(t, "queued", undefined); continue; }
+      if ((t.retries ?? 0) >= MAX_RETRIES) continue;
+      const reason = (t.reason ?? "ไม่ทราบสาเหตุ").replace(/\s+/g, " ").slice(0, 300);
+      const text = `${RETRY}\n\n# ที่ติดอยู่\n${t.reason ?? reason}`;
+      const gone = !!t.session && !terminals.view().some((s) => s.sessionId === t.session);
+      const lead = t.session ? "cli" : t.auto ? "advisor" : t.team.members.find((m) => m.lead)!.id;
+      store.updateTask(t.id, {
+        ...(gone ? background(t, text) : { followup: { member: lead, text } }),
+        status: "queued", retries: (t.retries ?? 0) + 1, decided: [...(t.decided ?? []), reason],
+        round: 0, reason: undefined, awaiting: undefined, handoff: undefined, hold: false,
+      });
+      changed();
+    }
+  }
+
+  /** กันเครื่องหลับเองระหว่างมีงาน ปิดฝาเครื่องยังหลับอยู่ */
+  let awake: ReturnType<typeof Bun.spawn> | undefined;
+  function stayAwake(busy: boolean) {
+    if (opts.deps || process.platform !== "darwin") return;
+    const want = busy && store.config().unattended;
+    if (want && !awake) awake = Bun.spawn(["caffeinate", "-i", "-w", String(process.pid)], { stdout: "ignore", stderr: "ignore" });
+    else if (!want && awake) { awake.kill(); awake = undefined; }
+  }
+
   function tick() {
+    retry();
     for (const p of store.projects()) if (store.batching(p)) void collect(p).catch((e) => console.error(`รวมงานของ ${p.name} ไม่สำเร็จ: ${e.message}`));
     pick();
     const max = store.config().maxTasks;
     const all = store.allTasks();
     const finished = new Set(store.projects().flatMap((p) => store.tasks(p).filter((t) => batch.satisfied(p, t)).map((t) => t.id)));
     const ready = all.filter((t) => t.status === "queued" && !(t.waitUntil! > Date.now()) && (t.blockedBy ?? []).every((b) => finished.has(b)));
+    stayAwake(live.size > 0 || ready.length > 0 || all.some((t) => t.status === "running" || (t.status === "queued" && !!t.waitUntil)));
     const open = new Set(terminals.view().map((s) => s.sessionId));
     // การ์ดที่กำลังรวม branch หลักอยู่ รอให้จบก่อนใช้ worktree
     for (const t of ready.filter((t) => t.session && !updating.has(t.id)).sort(queueOrder)) {
@@ -483,7 +520,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
   }
 
   const collecting = new Set<string>();
-  /** รวมการ์ดที่รออยู่เข้า branch รวมทีละใบ แล้วเปิด PR เดียวเมื่อไม่มีงานเหลือ */
+  /** รวมการ์ดที่รออยู่เข้า branch รวมทีละใบ แล้วเปิดหรืออัปเดต PR เดียวทันที */
   async function collect(p: store.Project) {
     if (collecting.has(p.id)) return;
     collecting.add(p.id);
@@ -511,17 +548,11 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
         changed();
       }
       const round = store.project(p.id)?.batch;
-      if (round && !round.error && idle(p, round) && (await git.rev(p.path, `refs/heads/${round.branch}`)) !== round.pushed) await publishBatch(p);
+      if (round && (!round.error || (round.retryAt ?? 0) <= Date.now()) && batch.joined(p, round).length && (await git.hasRemote(p.path))
+        && (await git.rev(p.path, `refs/heads/${round.branch}`)) !== round.pushed) await publishBatch(p);
     } finally {
       collecting.delete(p.id);
     }
-  }
-
-  /** ไม่มีงานที่กำลังจะเข้ารอบนี้แล้ว */
-  function idle(p: store.Project, round: store.Batch) {
-    const auto = store.project(p.id)!.autoPick !== false;
-    return !!batch.joined(p, round).length && !store.tasks(p).some((t) => (!t.adopted && (t.status === "queued" || t.status === "running"))
-      || batch.pending(t) || (auto && t.status === "backlog" && !t.hold && !t.session));
   }
 
   async function publishBatch(p: store.Project) {
@@ -531,7 +562,9 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       if (url) notify(`PR รวมพร้อมรีวิว: ${url}`);
     } catch (e) {
       const round = store.project(p.id)!.batch;
-      if (round) store.setBatch(p.id, { ...round, error: (e as Error).message.slice(0, 500) });
+      // เน็ตหรือ gh ล้มชั่วคราว ลองใหม่เองโดยเว้นนานขึ้น ไม่เกินครึ่งชั่วโมง
+      const fails = (round?.fails ?? 0) + 1;
+      if (round) store.setBatch(p.id, { ...round, error: (e as Error).message.slice(0, 500), fails, retryAt: Date.now() + Math.min(30, 2 ** (fails - 1)) * 60_000 });
     }
     changed();
   }
@@ -632,14 +665,14 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       const mine = sessions.filter((s) => (p.git === false ? s.cwd === p.path || s.cwd.startsWith(`${p.path}/`) : store.repoRoot(s.cwd) === p.path));
       return { ...p, batching: store.batching(p), keepUp: p.keepUp !== false, autoPick: p.autoPick !== false, sessions: mine.length, busy: mine.some((s) => s.status === "busy") };
     }),
-    settings: { teamSize: store.teamSize(), permissionModel: store.config().permissionModel, run: store.config().run, allowAll: store.config().allowAll },
+    settings: { teamSize: store.teamSize(), permissionModel: store.config().permissionModel, run: store.config().run, allowAll: store.config().allowAll, unattended: store.config().unattended },
     teams: teams.teams(),
     roles: teams.ROLES,
     tasks: projects.flatMap((p) => keyed(p).map((t) => ({
       ...t, pr: t.status === "pr" && !t.batched ? prs.get(t.id) : undefined, satisfied: batch.satisfied(p, t), pending: batch.pending(t),
       batchPr: t.batched && t.batched.id === p.batch?.id ? p.batch?.prUrl : undefined,
     }))).sort(queueOrder),
-    running: Object.fromEntries([...live].map(([id, l]) => [id, { agents: l.run.states(), questions: l.run.questions }])),
+    running: Object.fromEntries([...live].map(([id, l]) => [id, { agents: l.run.states(), questions: l.run.questions, now: l.run.doing() }])),
     terminals: {
       sessions: sessions.map((s) => {
         const root = s.cwd ? store.repoRoot(s.cwd) : null;
@@ -803,6 +836,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       if ("teamSize" in body) store.saveConfig({ teamSize: store.teamSize(body.teamSize) });
       if ("permissionModel" in body && (MODELS as readonly string[]).includes(String(body.permissionModel))) store.saveConfig({ permissionModel: String(body.permissionModel) });
       if ("allowAll" in body) store.saveConfig({ allowAll: body.allowAll === true });
+      if ("unattended" in body) store.saveConfig({ unattended: body.unattended === true });
       if ("autoPick" in body) store.setAutoPick(String(body.projectId), !!body.autoPick);
       if ("batching" in body) store.setBatching(String(body.projectId), !!body.batching);
       if ("keepUp" in body) store.setKeepUp(String(body.projectId), !!body.keepUp);
@@ -848,7 +882,8 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     if (path === "/api/tasks/move") {
       const to = String(body.to) as store.Status;
       if (!["backlog", "queued", "running", "stopped", "done", "closed"].includes(to)) return json({ error: "ไม่มีคอลัมน์นั้น" }, 400);
-      return move(task, to, body.before);
+      if (to === "queued" || to === "running") store.updateTask(task.id, { retries: undefined });
+      return move(store.findTask(task.id)!, to, body.before);
     }
     if (path === "/api/stop") {
       if (run) run.stop();
@@ -865,7 +900,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
         status: "queued", reason: undefined, sessions: {}, followup: undefined, waitUntil: undefined, plan: undefined,
         steps: undefined, checks: undefined, setup: undefined, baseline: undefined, results: undefined,
         hold: false, manual: false, awaiting: undefined, startNow: false,
-        wait: undefined, waited: undefined, waitErrors: undefined,
+        wait: undefined, waited: undefined, waitErrors: undefined, retries: undefined, decided: undefined,
         ...(task.routed ? { session: undefined, routed: false } : {}),
         ...(task.auto ? { team: teams.autoTeam(task.team.members.find((m) => m.lead)?.model) } : {}),
       });
@@ -895,7 +930,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       else {
         // งานจบแล้ว: เปิดต่อด้วย session เดิม งานที่ AI จัดทีมส่งให้ Orchestrator แบ่งงานใหม่เสมอ
         const to = task.session ? "cli" : task.auto ? "advisor" : member!.id;
-        store.updateTask(task.id, { status: "queued", ...(task.adopted ? { body: `${task.body}\n\n${text}` } : {}), followup: { member: to, text }, startNow: !!body.startNow, manual: false, hold: false, awaiting: undefined });
+        store.updateTask(task.id, { status: "queued", ...(task.adopted ? { body: `${task.body}\n\n${text}` } : {}), followup: { member: to, text }, retries: undefined, startNow: !!body.startNow, manual: false, hold: false, awaiting: undefined });
         tick();
       }
       return ok();
@@ -985,6 +1020,6 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     port: server.port!,
     tick,
     sweep,
-    stop() { shutdown = true; timers.forEach(clearInterval); live.forEach((l) => l.run.stop(SHUTDOWN)); server.stop(true); },
+    stop() { shutdown = true; awake?.kill(); timers.forEach(clearInterval); live.forEach((l) => l.run.stop(SHUTDOWN)); server.stop(true); },
   };
 }
