@@ -1,5 +1,5 @@
 {
   "name": "stili",
-  "version": "1.1.0",
+  "version": "2.0.0",
   "description": "บอร์ดงานบน localhost สั่งงานแล้ว AI ทำจนได้ PR ให้รีวิว"
 }

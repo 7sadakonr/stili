@@ -39,6 +39,9 @@ function board(s: any, all: boolean): string {
         : t.prUrl ?? t.reason?.split("\n")[0] ?? "";
       const steps = t.status === "running" || t.status === "escalated" ? (t.steps ?? []).map((x: any) => `${x.id} ${MARK[x.status]}`).join(" ") : "";
       out.push(`  ${t.key.padEnd(8)} ${STATUS[t.status].padEnd(8)} ${t.title.split("\n")[0].slice(0, 50)}${where ? `  — ${where}` : ""}${steps ? `  [${steps}]` : ""}`);
+      const agents = t.status === "running" ? mine.find((x: any) => x.sessionId === t.session)?.agents ?? [] : [];
+      for (const a of agents.filter((x: any) => x.status === "doing"))
+        out.push(`             ${a.parent ? "  └ " : ""}◐ ${a.title.slice(0, 40)}${a.activity ? `  ${a.activity}` : ""}`);
     }
   }
   return out.join("\n") || "ยังไม่มีการ์ด";

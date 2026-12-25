@@ -12,6 +12,9 @@ let S = { settings: {}, projects: [], tasks: [], terminals: { sessions: [] } };
 let project = localStorage.getItem("stili.project") ?? "";
 let selected = null;
 let showDone = false;
+/** agent ที่เปิดดูรายละเอียดอยู่ และตัวที่ช่องสั่งต่อกำลังจะส่งถึง */
+let shownAgent = null;
+let talking = null;
 
 // สร้าง element ด้วย textContent เท่านั้น ข้อความจาก agent ไม่ถูกตีความเป็น HTML
 function h(tag, props = {}, ...kids) {
@@ -108,6 +111,67 @@ function renderTop() {
 
 const current = () => S.tasks.find((t) => t.id === selected);
 
+const minutes = (ms) => (ms < 60_000 ? "ไม่ถึงนาที" : `${Math.floor(ms / 60_000)} นาที`);
+/** ผู้ตรวจตอบเป็น json ท้ายรายงาน */
+function verdict(a) {
+  if (a.type !== "stili:reviewer" || a.status !== "done") return "";
+  const pass = [...(a.report ?? "").matchAll(/"pass"\s*:\s*(true|false)/g)].at(-1)?.[1];
+  return pass === "true" ? "ผ่าน" : pass === "false" ? "ไม่ผ่าน" : "";
+}
+
+/** ต้นไม้ของ Orchestrator และ agent ในแชตที่ถือการ์ด */
+function agentTree(t) {
+  const session = t.status === "running" && S.terminals.sessions.find((s) => s.sessionId === t.session);
+  if (!session) return null;
+  const agents = session.agents ?? [];
+  const stall = (S.settings.stallMinutes ?? 0) * 60_000;
+  const waiting = agents.filter((a) => !a.parent && a.status === "doing").length;
+  const rows = [h("div", { className: "agent" },
+    h("span", { className: "dot doing" }, "◐"),
+    h("span", { className: "who" }, "Orchestrator"),
+    h("span", { className: "what" }, waiting ? `รอ agent ${waiting} ตัว` : session.activity ?? (session.working ? "กำลังคิด" : "ว่าง")))];
+  const add = (a, depth) => {
+    const family = agents.filter((c) => c.parent === a.id);
+    const silent = Date.now() - Math.max(a.seenAt, ...family.map((c) => c.seenAt));
+    const quiet = a.status === "doing" && stall && silent > stall;
+    const result = verdict(a);
+    const state = quiet ? "quiet" : result === "ไม่ผ่าน" ? "failed" : a.status;
+    const what = a.status === "doing"
+      ? quiet ? `เงียบ ${minutes(silent)}` : `${a.activity ?? "กำลังคิด"} · ${minutes(Date.now() - a.startedAt)}`
+      : `${a.status === "stopped" ? "ถูกหยุด" : result || "เสร็จ"} · ${minutes(a.seenAt - a.startedAt)}`;
+    const expanded = shownAgent === a.id;
+    const button = (label, onclick) => h("button", { type: "button", className: "small", onclick }, label);
+    rows.push(h("div", { className: `agent${depth ? " child" : ""}` },
+      h("span", { className: `dot ${state}` }, { doing: "◐", done: "✓", stopped: "■", quiet: "⚠", failed: "✗" }[state]),
+      h("button", { type: "button", className: "who", ariaExpanded: String(expanded), onclick: () => { shownAgent = expanded ? null : a.id; render(); } }, a.title),
+      h("span", { className: `what${quiet ? " warn" : ""}` }, what),
+      a.status === "doing" ? button("สั่ง", () => talk({ taskId: t.id, agentId: a.id, title: a.title })) : null,
+      a.status === "doing" ? button("หยุด", () => post("/api/agent/stop", { taskId: t.id, agentId: a.id })) : null,
+      a.status !== "doing" && a.report ? button("ดูรายงาน", () => { shownAgent = expanded ? null : a.id; render(); }) : null));
+    if (expanded) rows.push(h("div", { className: "agentDetail" },
+      a.history?.length ? h("pre", {}, a.history.join("\n")) : h("p", { className: "m" }, "ยังไม่มีการใช้เครื่องมือ"),
+      a.report ? h("p", { className: "text" }, a.report) : null,
+      a.status === "doing" ? null : button("สั่งต่อ", () => talk({ taskId: t.id, agentId: a.id, title: a.title }))));
+    family.forEach((c) => add(c, depth + 1));
+  };
+  agents.filter((a) => !a.parent || !agents.some((p) => p.id === a.parent)).forEach((a) => add(a, 0));
+  return h("div", {}, h("h3", {}, "Agent"), ...rows);
+}
+
+function talk(target) {
+  talking = target;
+  renderPanel();
+  $("msg").focus();
+}
+
+function stepRow(t, s) {
+  return h("div", { className: "stepRow" },
+    h("p", { className: `step ${s.status}` }, `${STEP_MARK[s.status]} ${s.title}${s.note ? ` · ${s.note}` : ""}${s.attempts ? ` (ไม่ผ่าน ${s.attempts} ครั้ง)` : ""}`),
+    t.status === "running" && t.orchestrated
+      ? h("button", { type: "button", className: "small", onclick: () => post("/api/step/redo", { taskId: t.id, stepId: s.id }) }, "ทำใหม่")
+      : null);
+}
+
 function renderPanel() {
   const t = current();
   $("panel").hidden = !t;
@@ -121,7 +185,7 @@ function renderPanel() {
   $("actions").replaceChildren(...[
     link(prOf(t), "เปิด PR ใน GitHub ↗"),
     t.status === "backlog" ? act("ให้ทำเลย", () => move("queued"), "pri") : null,
-    busy ? act("หยุด", () => post("/api/stop", { taskId: t.id })) : null,
+    busy ? act("หยุดทั้งการ์ด", () => post("/api/stop", { taskId: t.id })) : null,
     t.status !== "running" && t.status !== "closed" ? act("ปิด", () => move("closed")) : null,
   ].filter(Boolean));
   const steps = t.steps ?? [];
@@ -132,15 +196,20 @@ function renderPanel() {
     block("ที่ไม่สำเร็จ", t.summary?.failed),
     t.decided?.length ? block("ติดแล้วลองใหม่เอง", t.decided.join("\n")) : null,
     t.loops?.length ? block("รอบที่ทำจนถึงเป้า", t.loops.map((l, i) => `รอบ ${i + 1}: ${l.pass ? "ผ่าน" : `ยังขาด ${l.reason}`}`).join("\n")) : null,
-    steps.length ? h("div", {}, h("h3", {}, "งานย่อย"), ...steps.map((s) => h("p", { className: `step ${s.status}` }, `${STEP_MARK[s.status]} ${s.title}`))) : null,
+    agentTree(t),
+    steps.length ? h("div", {}, h("h3", {}, "งานย่อย"), ...steps.map((s) => stepRow(t, s))) : null,
     t.ws?.branch ? h("p", { className: "m" }, `branch ${t.ws.branch}`) : null,
     block("คำสั่งงาน", t.body),
   ].filter(Boolean));
   $("say").hidden = ["queued", "backlog", "closed"].includes(t.status);
+  if (talking && (talking.taskId !== t.id || t.status !== "running")) talking = null;
+  $("msg").placeholder = talking ? `สั่ง ${talking.title} แล้วกด Enter (Esc ยกเลิก)` : "สั่งต่อ แล้วกด Enter";
 }
 
 function open(id) {
   selected = id === selected ? null : id;
+  shownAgent = null;
+  talking = null;
   $("msg").value = "";
   render();
 }
@@ -172,10 +241,19 @@ $("ctext").onkeydown = (e) => {
 };
 $("say").onsubmit = async (e) => {
   e.preventDefault();
-  if (await post("/api/say", { taskId: selected, text: $("msg").value })) $("msg").value = "";
+  const sent = talking
+    ? await post("/api/agent/say", { taskId: talking.taskId, agentId: talking.agentId, text: $("msg").value })
+    : await post("/api/say", { taskId: selected, text: $("msg").value });
+  if (sent) { $("msg").value = ""; talking = null; renderPanel(); }
 };
 $("closePanel").onclick = () => open(selected);
-document.addEventListener("keydown", (e) => { if (e.key === "Escape" && selected) open(selected); });
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape" || !selected) return;
+  if (talking) { talking = null; renderPanel(); }
+  else open(selected);
+});
+// เวลาที่ผ่านไปและความเงียบเปลี่ยนเองโดยไม่มีเหตุการณ์จาก server
+setInterval(() => { if (selected) renderPanel(); }, 30_000);
 
 function render() {
   renderTop();
