@@ -102,6 +102,12 @@ export interface Task {
   unchanged?: boolean;
   /** ถูกส่งกลับมาแก้ตอนเข้า branch รวมกี่ครั้ง */
   batchFixes?: number;
+  /** ผลผู้ตรวจเป้าหมายแต่ละรอบ (src/loop.ts) */
+  loops?: { pass: boolean; reason: string; agent?: string; tree?: string; steps?: number }[];
+  /** รอบเป้าหมาย (จำนวน loops) ที่เคยสั่งให้สร้างผู้ตรวจแล้ว */
+  goalAsked?: number;
+  /** ข้อความสั่งเพิ่มจากผู้ใช้ */
+  asked?: string[];
 }
 /** รอบที่เปิดอยู่: การ์ดที่ผ่านตรวจเข้า branch นี้ แล้วจบด้วย PR เดียว */
 export interface Batch {
@@ -141,6 +147,8 @@ export interface Config {
   unattended: boolean;
   /** ค่าเริ่มต้นของโปรเจกต์ที่ไม่ได้ตั้งเอง: รวมการ์ดเป็น PR เดียว */
   batching: boolean;
+  /** รอบสูงสุดของ loop จนถึงเป้าหมาย 0 คือปิด */
+  maxLoops: number;
   /** model ของ Permission agent */
   permissionModel: string;
   /** เปิด claude ใน terminal แล้วเปิด server และเพิ่มโปรเจกต์ให้เอง */
@@ -168,7 +176,7 @@ export function writeJson(file: string, value: unknown) {
   renameSync(tmp, file);
 }
 
-const DEFAULTS: Config = { maxTasks: 4, compact: 400_000, summarizerModel: "haiku", advisorModel: "opus", workerModel: "sonnet", reviewerModel: "sonnet", teamSize: 3, permissionModel: "haiku", run: "tabs", arctriTabs: 2, allowAll: true, unattended: true, batching: true, configDirs: [""], autoStart: true };
+const DEFAULTS: Config = { maxTasks: 4, compact: 400_000, summarizerModel: "haiku", advisorModel: "opus", workerModel: "sonnet", reviewerModel: "sonnet", teamSize: 3, permissionModel: "haiku", run: "tabs", arctriTabs: 2, allowAll: true, unattended: true, batching: true, maxLoops: 5, configDirs: [""], autoStart: true };
 export function config(): Config {
   return { ...DEFAULTS, ...readJson<Partial<Config>>(join(home(), "config.json"), {}) };
 }

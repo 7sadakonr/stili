@@ -1,6 +1,7 @@
 import { expect, test, setDefaultTimeout } from "bun:test";
 import { join } from "node:path";
 import { childEnv, type AgentOptions } from "../src/agent";
+import * as cli from "../src/cli";
 import { createServer } from "../src/server";
 import * as store from "../src/store";
 import { team } from "../src/teams";
@@ -612,5 +613,197 @@ test("/stili:goal keeps the same chat working until the checks pass, then opens 
     expect(card().prUrl).toBe("https://pr/goal");
   } finally {
     t.s.stop();
+  }
+});
+
+const review = (pass: boolean, reason: string) => `\`\`\`json\n{"pass": ${pass}, "reason": "${reason}"}\n\`\`\``;
+
+/** claude ใน terminal ที่รับการ์ดแบบ Orchestrator และงานย่อย w1 ผ่านตรวจแล้ว */
+async function looped(opts: Partial<Parameters<typeof createServer>[0]> = {}, unattended = true) {
+  const t = await terminal(opts);
+  store.saveConfig({ unattended });
+  const hook = async (event: string, extra: object = {}) => ((await (await t.hook(event, { orchestrates: true, ...extra })).json()) as any).output;
+  let seq = 0;
+  const run = async (type: string, description: string, report = "เสร็จ") => {
+    const out = await hook("PreToolUse", { tool_name: "Agent", tool_input: { subagent_type: type, description } });
+    if (out) return out.hookSpecificOutput.permissionDecisionReason as string;
+    const id = `g${++seq}`;
+    await hook("SubagentStart", { agent_id: id, agent_type: type });
+    await hook("SubagentStop", { agent_id: id, last_assistant_message: report });
+    return "";
+  };
+  const plan = (...ids: string[]) => hook("PreToolUse", { tool_name: "Write", tool_input: {
+    file_path: `${t.task().ws!.dir}/.stili/plan.json`,
+    content: JSON.stringify({ action: "assign", checks: [], tasks: ids.map((id) => ({ id, title: `งาน ${id}`, instructions: "ทำ", accept: "ผ่าน", role: "coder", model: "sonnet", after: [] })) }),
+  } });
+  const work = async (id: string) => {
+    await run("stili:worker", `${id} งาน`);
+    sh(t.task().ws!.dir, "sh", "-c", `echo ${id} > ${id}.txt`);
+    await run("stili:reviewer", `ตรวจ ${id}`, review(true, "ผ่าน"));
+  };
+  /** จบรอบด้วย done แล้วคืนข้อความที่ stili ส่งกลับ */
+  const finish = async (extra = "") => {
+    const next = t.wake();
+    await until(async () => (await t.state()).terminals.sessions[0]?.linked);
+    await hook("Stop", { last_assistant_message: done(extra), background_tasks: [] });
+    return (await next).message as string;
+  };
+  await hook("SessionStart");
+  const { woken } = await t.link();
+  await t.add({ body: "ต้องมีสองไฟล์" });
+  const brief = (await woken).message as string;
+  await plan("w1");
+  await work("w1");
+  return { ...t, hook, run, plan, work, finish, brief };
+}
+
+test("a terminal Orchestrator loops until an independent goal review passes, then opens a PR", async () => {
+  const bodies: string[] = [];
+  const t = await looped({ deps: { openPr: async (_ws, _t, _title, body) => { bodies.push(body); return "https://pr/loop"; } } });
+  try {
+    expect(t.brief).toContain('description "ตรวจ goal"');
+    expect(t.brief).toContain("ตรวจว่างานในโฟลเดอร์นี้ถึงเป้าหมายของการ์ดหรือยัง");
+    expect(t.brief).toContain(join(t.repo, ".stili", "memory.md"));
+
+    const asked = await t.finish();
+    expect(asked).toContain("ตรวจ goal");
+    expect(asked).toContain("ต้องมีสองไฟล์");
+    expect(t.task()).toMatchObject({ status: "running", round: 1 });
+
+    expect(await t.run("stili:reviewer", "ตรวจ goal", review(false, "ยังขาดไฟล์ที่สอง"))).toBe("");
+    const again = await t.finish();
+    expect(again).toContain("ยังขาดไฟล์ที่สอง");
+    expect(again).toContain("1/5");
+    expect(again).toContain(".stili/plan.json");
+    expect(t.task()).toMatchObject({ status: "running", round: 0, loops: [{ pass: false, steps: 1 }] });
+
+    // ผลตรวจที่บันทึกแล้วใช้ซ้ำไม่ได้
+    expect(await t.finish()).toContain('description "ตรวจ goal"');
+    expect(t.task().loops).toHaveLength(1);
+
+    // ผลตรวจก่อน worker รอบล่าสุดใช้ไม่ได้
+    await t.plan("w1", "w2");
+    expect(await t.run("stili:reviewer", "ตรวจ goal", review(true, "ครบ"))).toContain("ต้องรอ w2");
+    await t.work("w2");
+    await t.run("stili:reviewer", "ตรวจ goal", review(true, "ครบ"));
+    await t.work("w2");
+    expect(await t.finish()).toContain('description "ตรวจ goal"');
+    expect(bodies).toEqual([]);
+
+    await t.run("stili:reviewer", "ตรวจ goal", review(true, "ครบ"));
+    await t.hook("Stop", { last_assistant_message: done(), background_tasks: [] });
+    await until(() => t.task().status === "pr");
+    expect(t.task()).toMatchObject({ status: "pr", prUrl: "https://pr/loop", loops: [{ pass: false }, { pass: true }] });
+    expect(bodies[0]).toContain("### รอบที่ทำจนถึงเป้าหมาย");
+    expect(bodies[0]).toContain("ยังขาดไฟล์ที่สอง");
+  } finally {
+    t.s.stop();
+  }
+});
+
+test("a terminal loop that runs out of rounds waits for a person, and dragging the card back starts over", async () => {
+  const t = await looped();
+  try {
+    store.saveConfig({ maxLoops: 1 });
+    await t.run("stili:reviewer", "ตรวจ goal", review(false, "ขาด ก"));
+    await t.hook("Stop", { last_assistant_message: done(), background_tasks: [] });
+    await until(() => t.task().status === "escalated");
+    expect(t.task()).toMatchObject({ status: "escalated", awaiting: "cli", loops: [{ pass: false }] });
+    expect(t.task().reason).toContain("ขาด ก");
+
+    const move = (to: string) => t.post("/api/tasks/move", { taskId: t.task().id, to });
+    await move("backlog");
+    expect(t.task().loops).toHaveLength(1);
+    await move("queued");
+    expect(t.task().loops).toBeUndefined();
+  } finally {
+    t.s.stop();
+  }
+});
+
+test("a goal review that started before a worker finished is not used", async () => {
+  const t = await looped();
+  try {
+    const spawn = (type: string, description: string) => t.hook("PreToolUse", { tool_name: "Agent", tool_input: { subagent_type: type, description } });
+    expect(await spawn("stili:worker", "w1 แก้เพิ่ม")).toBeFalsy();
+    expect(await spawn("stili:reviewer", "ตรวจ goal")).toBeFalsy();
+    await t.hook("SubagentStart", { agent_id: "late", agent_type: "stili:worker" });
+    await t.hook("SubagentStart", { agent_id: "early", agent_type: "stili:reviewer" });
+    await t.hook("SubagentStop", { agent_id: "early", last_assistant_message: review(true, "ครบ") });
+    await t.hook("SubagentStop", { agent_id: "late", last_assistant_message: "เสร็จ" });
+    await t.run("stili:reviewer", "ตรวจ w1", review(true, "ผ่าน"));
+    expect(await t.finish()).toContain('description "ตรวจ goal"');
+    expect(t.task().loops).toBeUndefined();
+  } finally {
+    t.s.stop();
+  }
+});
+
+test("files left behind by check commands do not count as progress", async () => {
+  const t = await looped();
+  const checks = ',"checks":["echo x >> out.log"]';
+  try {
+    await t.run("stili:reviewer", "ตรวจ goal", review(false, "ขาด ก"));
+    expect(await t.finish(checks)).toContain("ขาด ก");
+    await t.run("stili:reviewer", "ตรวจ goal", review(false, "ขาด ก"));
+    await t.hook("Stop", { last_assistant_message: done(checks), background_tasks: [] });
+    await until(() => t.task().status === "escalated");
+    expect(t.task().reason).toContain("ไม่มีอะไรเปลี่ยน");
+  } finally {
+    t.s.stop();
+  }
+});
+
+test("failed checks do not use up the chance to ask for a goal review, which is still bounded", async () => {
+  const t = await looped();
+  const checks = ',"checks":["test -f ok.txt"]';
+  try {
+    await t.finish(checks);
+    await t.finish(checks);
+    expect(t.task()).toMatchObject({ status: "running", round: 2 });
+    sh(t.task().ws!.dir, "sh", "-c", "echo ok > ok.txt");
+    expect(await t.finish(checks)).toContain('description "ตรวจ goal"');
+    expect(t.task()).toMatchObject({ status: "running", round: 1 });
+    await t.finish(checks);
+    await t.hook("Stop", { last_assistant_message: done(checks), background_tasks: [] });
+    await until(() => t.task().status === "escalated");
+    expect(t.task().reason).toContain("ยังไม่มีผลตรวจ goal");
+  } finally {
+    t.s.stop();
+  }
+});
+
+test("the goal reviewer is refused when the card does not loop", async () => {
+  const t = await looped({}, false);
+  try {
+    expect(t.brief).not.toContain("ตรวจ goal");
+    expect(await t.run("stili:reviewer", "ตรวจ goal")).toContain("description ต้องขึ้นต้น");
+  } finally {
+    t.s.stop();
+  }
+});
+
+test("a new terminal taking over an unplanned round is told what is still missing", () => {
+  const { repo } = sandbox();
+  store.saveConfig({ unattended: true });
+  const p = store.addProject(repo);
+  const task = store.addTask(p, { title: "ก", source: "web", team: team("solo")!, auto: true });
+  const t = { ...task, orchestrated: true, loops: [{ pass: false, reason: "ขาดไฟล์ที่สอง", steps: 1 }] };
+  expect(cli.resume(p, t, "")).toContain("ยังขาด: ขาดไฟล์ที่สอง");
+  const step = { id: "w", title: "w", accept: "", instructions: "", after: [], status: "done" as const, attempts: 0, isolated: false };
+  expect(cli.resume(p, { ...t, steps: [step, step] }, "")).not.toContain("ยังขาด: ");
+});
+
+test("a goal card whose terminal is gone stays a goal when the background team takes it", async () => {
+  const { repo } = sandbox();
+  const p = store.addProject(repo);
+  const task = store.addTask(p, { title: "ก", source: "cli", team: team("solo")!, auto: true, session: "gone", goal: true });
+  const agent = (_: AgentOptions) => ({ busy: false, ask: () => new Promise<string>(() => {}), say() {}, interrupt() {}, kill() {} });
+  const { s } = start({ deps: { agent } });
+  try {
+    await until(() => !store.findTask(task.id)!.session);
+    expect(store.findTask(task.id)).toMatchObject({ goal: true });
+  } finally {
+    s.stop();
   }
 });

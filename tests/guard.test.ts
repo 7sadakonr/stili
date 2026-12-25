@@ -1,14 +1,14 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { blockedCommand } from "../src/guard";
 import { decide } from "../src/policy";
+import { tempDir } from "./tmp";
 
 // อยู่นอก /tmp เพื่อให้การเขียนนอกโฟลเดอร์งานถูกตรวจจริง
-const root = mkdtempSync(join(homedir(), ".stili-guard-test-"));
+const root = tempDir(".stili-guard-test-", homedir());
 writeFileSync(join(root, "a.js"), "");
-process.on("exit", () => Bun.spawnSync(["rm", "-rf", root]));
 const tree = { root, place: "worktree" as const };
 const folder = { root, place: "folder" as const };
 const check = (ctx: typeof tree | typeof folder, list: string[], blocked: boolean) => {

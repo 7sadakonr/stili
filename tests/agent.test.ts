@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { ClaudeAgent, childEnv, type AgentEvent, type AgentOptions } from "../src/agent";
 import { saveConfig } from "../src/store";
+import { tempDir } from "./tmp";
 
 // claude จำลองที่พูด protocol stream-json
 const FAKE = `#!/usr/bin/env bun
@@ -27,7 +28,7 @@ for await (const line of console) {
 `;
 
 function agent(events: AgentEvent[] = [], extra: Partial<AgentOptions> = {}) {
-  const bin = join(mkdtempSync(join(tmpdir(), "stili-ag-")), "claude");
+  const bin = join(tempDir("stili-ag-"), "claude");
   writeFileSync(bin, FAKE);
   chmodSync(bin, 0o755);
   return new ClaudeAgent({
@@ -85,7 +86,7 @@ test("kill rejects a waiting ask", async () => {
 
 test("claudeConfigDir in config.json overrides the inherited CLAUDE_CONFIG_DIR", () => {
   const saved = { home: process.env.STILI_HOME, dir: process.env.CLAUDE_CONFIG_DIR };
-  process.env.STILI_HOME = mkdtempSync(join(tmpdir(), "stili-cfg-"));
+  process.env.STILI_HOME = tempDir("stili-cfg-");
   process.env.CLAUDE_CONFIG_DIR = "/inherited";
   try {
     expect(childEnv().CLAUDE_CONFIG_DIR).toBe("/inherited");
@@ -107,7 +108,7 @@ test("a rejected rate limit is reported with its reset time", async () => {
 
 test("background agents never inherit the Arctri tab", () => {
   const home = process.env.STILI_HOME;
-  process.env.STILI_HOME = mkdtempSync(join(tmpdir(), "stili-cfg-"));
+  process.env.STILI_HOME = tempDir("stili-cfg-");
   const keys = ["ARCTRI_SESSION", "ARCTRI_MCP_URL", "ARCTRI_MCP_TOKEN", "ARCTRI_PLUGIN_DIR"];
   const saved = keys.map((k) => process.env[k]);
   try {

@@ -1,9 +1,10 @@
 // งานที่ AI จัดทีมเอง: Advisor แบ่งงาน → worker ทำใน worktree ของตัวเอง → ตรวจ → รวม → PR
 import { existsSync } from "node:fs";
 import { openFound } from "./cards";
-import { settleCard } from "./batch";
+import { decisions, settleCard } from "./batch";
 import * as git from "./git";
 import { blockedCommand } from "./guard";
+import { goalBrief, judge, looping, unplanned } from "./loop";
 import { RateLimited } from "./agent";
 import { advisorSystem, reviewStep, stepBrief } from "./prompts";
 import * as store from "./store";
@@ -67,12 +68,14 @@ export class Flow extends Run {
       this.update({ steps: this.steps.filter((s) => !ids.has(s.id)), team: { ...this.task.team, members: this.members.filter((m) => !ids.has(m.id)) } });
       if (left.length) prompt = `${first}\n\n(งานย่อยที่ยังไม่เสร็จถูกยกเลิก: ${left.map((s) => s.title).join(", ")})`;
     } else if (resumed && this.steps.length) {
-      prompt = null;
+      prompt = unplanned(this.task);
       this.update({ steps: this.steps.map((s) => (s.status === "done" ? s : { ...s, status: "todo" as const })) });
     }
 
     let bad = 0;
-    for (let turn = 0; turn < MAX_TURNS; turn++) {
+    // รอบที่ทำจนถึงเป้าได้เพดานเพิ่ม ไม่ให้ถูกตัดก่อน
+    const limit = () => MAX_TURNS + 3 * (this.task.loops?.length ?? 0);
+    for (let turn = 0; turn < limit(); turn++) {
       if (prompt !== null) {
         const v = parseVerdict(await this.turn(this.lead.id, prompt));
         this.canAsk = false;
@@ -102,7 +105,7 @@ export class Flow extends Run {
       if (failed) return this.finish("escalated", { reason: failed });
       prompt = `งานย่อยเสร็จและรวมแล้ว:\n${this.steps.map((s) => `## ${s.title}\n${s.report ?? ""}`).join("\n")}\n\nตรวจภาพรวม แล้วตอบ done หรือ assign งานเพิ่ม`;
     }
-    this.finish("escalated", { reason: `เกิน ${MAX_TURNS} รอบของ Orchestrator โดยยังไม่จบ` });
+    this.finish("escalated", { reason: `เกิน ${limit()} รอบของ Orchestrator โดยยังไม่จบ` });
   }
 
   /** Orchestrator ขอรอการ์ดอื่น คืน prompt ถ้าทำต่อได้เลยหรือขอผิด หรือ null ถ้าพักหรือจบแล้ว */
@@ -259,6 +262,24 @@ export class Flow extends Run {
     });
   }
 
+  /** ผู้ตรวจอิสระเทียบงานกับเป้าหมายของการ์ด */
+  private reach(summary: string, tree: string) {
+    return this.lock("review", async () => {
+      // อ่านจากไฟล์ ผู้ใช้อาจสั่งเพิ่มระหว่างทำ
+      const brief = goalBrief(store.findTask(this.task.id)!, summary);
+      this.drop("reviewer");
+      this.reviewDir = this.ws!.dir;
+      const verdict = parseReview(await this.turn("reviewer", brief))
+        ?? parseReview(await this.turn("reviewer", 'จบคำตอบด้วยบล็อก ```json {"pass":true|false,"reason":"..."}'));
+      // รอบหน้าเทียบกับสภาพหลังตรวจ ของที่คำสั่งตรวจและผู้ตรวจทิ้งไว้จึงไม่ดูเหมือนทีมทำเพิ่ม
+      const r = judge(this.project, store.findTask(this.task.id)!, verdict, tree, undefined, await git.tree(this.ws!));
+      this.update({ loops: r.loops });
+      const last = r.loops.at(-1)!;
+      this.note(`ผู้ตรวจเป้าหมาย รอบ ${r.loops.length}: ${last.pass ? "ผ่าน" : `ยังขาด ${last.reason.slice(0, 300)}`}`);
+      return r;
+    });
+  }
+
   private addResult(line: string) {
     this.update({ results: [...(this.task.results ?? []).filter((x) => x !== line), line].slice(-30) });
   }
@@ -292,6 +313,8 @@ export class Flow extends Run {
       return null;
     }
     if (this.steps.some((s) => s.status !== "done")) return "ยังมีงานย่อยไม่เสร็จ assign ใหม่หรือ escalate";
+    // จำก่อนรันคำสั่งตรวจรวม ไฟล์ที่คำสั่งตรวจทิ้งไว้ไม่นับเป็นความคืบหน้า
+    const tree = looping(this.task) ? await git.tree(this.ws!) : "";
     // งานชิ้นเดียวถูกตรวจครบตั้งแต่งานย่อยแล้ว
     if (this.steps.length > 1) {
       const accept = this.steps.map((s) => `- ${s.title}: ${s.accept}`).join("\n");
@@ -302,6 +325,14 @@ export class Flow extends Run {
           return null;
         }
         return `${failure}\n\nassign งานแก้`;
+      }
+    }
+    if (looping(this.task)) {
+      const r = await this.reach(v.summary, tree);
+      if (r.next === "again") return r.text;
+      if (r.next === "stop") {
+        this.finish("escalated", { reason: r.text });
+        return null;
       }
     }
     await this.ship(v);
@@ -328,7 +359,7 @@ export class Flow extends Run {
       this.note("โปรเจกต์ไม่มี remote จึงไม่เปิด PR");
       return this.finish("done");
     }
-    const url = await this.deps.openPr(this.ws!, this.task, v.title, body);
+    const url = await this.deps.openPr(this.ws!, this.task, v.title, `${body}${decisions(this.task)}`);
     this.finish("pr", { prUrl: url });
   }
 }

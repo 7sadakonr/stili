@@ -2,9 +2,11 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as arctri from "./arctri";
 import * as cli from "./cli";
+import { diskWatch } from "./disk";
 import { Flow } from "./flow";
 import * as batch from "./batch";
 import * as git from "./git";
+import { exhausted } from "./loop";
 import { gate, REVIEWER, stepOf, WORKER, type Job } from "./gate";
 import { assess, what } from "./permission";
 import { CONTINUE, Run, SHUTDOWN, type Deps } from "./runner";
@@ -79,7 +81,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
         const tab = terminals.arctri(sid);
         // มีแท็บ Arctri ให้รายงานบนแท็บแทน เก็บข้อความไว้เผื่อรายงานไม่ได้
         const held: string[] = [];
-        cli.settle({ deps: opts.deps ?? {}, changed, notify: tab ? (text) => held.push(text) : notify, say: (id, text) => terminals.say(id, text) }, t, last)
+        cli.settle({ deps: opts.deps ?? {}, changed, judged, notify: tab ? (text) => held.push(text) : notify, say: (id, text) => terminals.say(id, text) }, t, last)
           .finally(() => settling.delete(t.id))
           .then(async () => { if (tab && !(await reportSettled(tab, t.id))) held.forEach(notify); });
       }
@@ -154,6 +156,14 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       }
     },
   });
+  /** ผู้ตรวจเป้าหมายตัวล่าสุด ต้องเริ่มหลัง worker ทุกตัวจบ ไม่อย่างนั้นผลใช้ไม่ได้ */
+  function judged(sid: string) {
+    const list = terminals.agents(sid).filter((a) => !a.parent);
+    const worked = Math.max(0, ...list.filter((a) => a.type === WORKER).map((a) => (a.status === "doing" ? Infinity : a.end ?? a.seq)));
+    const last = list.filter((a) => a.type === REVIEWER && a.status === "done" && stepOf(a.title) === "goal" && a.seq > worked)
+      .sort((a, b) => a.seq - b.seq).at(-1);
+    return last ? { agent: last.id, report: last.report ?? "" } : null;
+  }
   const settling = new Set<string>();
   /** สถานะการ์ดหลังจบรอบ งานที่ยังทำต่อหรือกลับเข้าคิวไม่ต้องรายงาน คืน false เมื่อส่งไม่ได้ */
   async function reportSettled(tab: arctri.Tab, taskId: string): Promise<boolean> {
@@ -305,7 +315,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       const started = !!t.ws || !!now.summary;
       const message = text && same ? cli.again(p, now, text) : !same && started ? cli.resume(p, now, text === CONTINUE ? "" : text ?? "") : cli.brief(p, now);
       if (terminals.push(sid, message)) {
-        store.updateTask(t.id, { orchestrated: now.orchestrated, seenBy: sid, status: "running", ws, round: 0, reason: undefined, followup: undefined, startNow: false, manual: false, awaiting: undefined, wait: undefined, ...(text && same ? {} : { steps: undefined }) });
+        store.updateTask(t.id, { orchestrated: now.orchestrated, seenBy: sid, status: "running", ws, round: 0, goalAsked: undefined, reason: undefined, followup: undefined, startNow: false, manual: false, awaiting: undefined, wait: undefined, ...(text && same ? {} : { steps: undefined }) });
         changed();
         const tab = terminals.arctri(sid);
         if (tab && !now.adopted) void arctri.report(tab, "working", `${store.taskKey(p, now)} ${now.title} · ${ws.branch ?? "โฟลเดอร์จริง"}`);
@@ -448,7 +458,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     if (!store.config().unattended) return;
     for (const t of store.allTasks()) {
       if (t.status !== "escalated" || t.adopted || t.manual || live.has(t.id) || updating.has(t.id) || settling.has(t.id)) continue;
-      if ((t.retries ?? 0) >= MAX_RETRIES) continue;
+      if ((t.retries ?? 0) >= MAX_RETRIES || exhausted(t)) continue;
       const reason = (t.reason ?? "ไม่ทราบสาเหตุ").replace(/\s+/g, " ").slice(0, 300);
       const text = `${RETRY}\n\n# ที่ติดอยู่\n${t.reason ?? reason}`;
       const gone = !!t.session && !terminals.view().some((s) => s.sessionId === t.session);
@@ -471,7 +481,9 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     else if (!want && awake) { awake.kill(); awake = undefined; }
   }
 
+  const disk = diskWatch(notify);
   function tick() {
+    disk();
     retry();
     for (const p of store.projects()) if (store.batching(p)) void collect(p).catch((e) => console.error(`รวมงานของ ${p.name} ไม่สำเร็จ: ${e.message}`));
     pick();
@@ -490,7 +502,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
         if (!terminals.loaded) continue;
         store.updateTask(t.id, background(t));
         changed();
-      } else if (t.goal && !open.has(sid) && terminals.loaded) store.updateTask(t.id, { ...unassigned(t), goal: false });
+      } else if (t.goal && !open.has(sid) && terminals.loaded) store.updateTask(t.id, unassigned(t));
       else if (!t.wait && t.routed && (!open.has(sid) || (!t.followup && !delivering.has(sid) && !terminals.ready(sid)))) store.updateTask(t.id, unassigned(t));
       else deliver(t);
     }
@@ -725,6 +737,8 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       if (waiting.length) return json({ error: `ต้องรอ ${waiting.map((t) => store.taskKey(p, t!)).join(", ")} เสร็จก่อน` }, 409);
     }
     const starting = !same && (to === "queued" || to === "running");
+    // คนสั่งทำใหม่เอง นับรอบใหม่ ไม่อย่างนั้นการ์ดที่ครบรอบแล้วหยุดทันที
+    const restart = starting && task.status !== "queued" && task.status !== "running";
     if (starting && task.status !== "running") {
       if (["done", "pr", "closed", "escalated"].includes(task.status)) {
         // ทำต่อจากงานที่จบหรือถามค้างไว้ ต้องมีคำสั่งจากคน
@@ -745,6 +759,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       const patch: Partial<store.Task> = { status: to === "running" ? "queued" : to === "done" && task.prUrl ? "pr" : to, reason: undefined, waitUntil: undefined, hold: false, startNow: false, awaiting: undefined };
       if (starting) Object.assign(patch, resumption(task), { startNow: to === "running", manual: false });
       else patch.manual = true;
+      if (restart) patch.loops = undefined;
       if (to === "backlog") Object.assign(patch, { hold: true, backlogAt: Date.now() }, task.routed ? unassigned(task) : {});
       if (to === "stopped") patch.reason = "ผู้ใช้ย้ายมารอ";
       if (to === "done") patch.reason = "ย้ายมารีวิวเอง";
@@ -822,16 +837,20 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       const typed = String(body.text ?? "").trim().slice(0, 20_000);
       if (!typed) return json({ error: "ข้อความว่าง" }, 400);
       const lead = task.session ? "cli" : task.auto ? "advisor" : task.team.members.find((m) => m.lead)!.id;
-      if (run) run.say(task.team.members.find((m) => m.lead)!.id, typed);
-      else if (task.session && task.status === "running") {
+      // ผู้ตรวจเป้าหมายต้องเห็นสิ่งที่สั่งเพิ่มด้วย
+      const asked = [...(task.asked ?? []), typed].slice(-5);
+      if (run) {
+        run.say(task.team.members.find((m) => m.lead)!.id, typed);
+        store.updateTask(task.id, { asked });
+      } else if (task.session && task.status === "running") {
         terminals.say(task.session, typed);
-        if (task.adopted) store.updateTask(task.id, { body: `${task.body}\n\n${typed}` });
+        store.updateTask(task.id, { asked, ...(task.adopted ? { body: `${task.body}\n\n${typed}` } : {}) });
       }
       else if (task.status === "queued" || task.status === "backlog") return json({ error: "งานยังไม่เริ่ม" }, 409);
       else if (task.status === "closed") return json({ error: "งานปิดแล้ว สร้างงานใหม่" }, 409);
       else {
         // งานจบแล้ว: เปิดต่อด้วย session เดิม
-        store.updateTask(task.id, { status: "queued", ...(task.adopted ? { body: `${task.body}\n\n${typed}` } : {}), followup: { member: lead, text: typed }, retries: undefined, manual: false, hold: false, awaiting: undefined });
+        store.updateTask(task.id, { status: "queued", ...(task.adopted ? { body: `${task.body}\n\n${typed}` } : {}), followup: { member: lead, text: typed }, asked, loops: undefined, retries: undefined, manual: false, hold: false, awaiting: undefined });
         tick();
       }
       return ok();
