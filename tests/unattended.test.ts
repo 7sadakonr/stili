@@ -4,9 +4,8 @@ import { assess } from "../src/permission";
 import { decisions } from "../src/batch";
 import { autoTeam } from "../src/teams";
 import { createServer } from "../src/server";
-import { sandbox } from "./fixtures";
+import { block, listed, sandbox, terminal } from "./fixtures";
 
-const block = (v: object) => "```json\n" + JSON.stringify(v) + "\n```";
 const until = async (f: () => unknown) => { for (let i = 0; i < 500 && !(await f()); i++) await Bun.sleep(20); expect(await f()).toBeTruthy(); };
 
 test("with nobody watching, a request that needs a person is refused instead of waiting", async () => {
@@ -21,20 +20,14 @@ test("with nobody watching, a request that needs a person is refused instead of 
 
 async function board(unattended: boolean) {
   const s = sandbox();
-  store.saveConfig({ unattended });
+  store.saveConfig({ unattended, maxLoops: 0 });
   const p = store.addProject(s.repo);
   store.setAutoPick(p.id, false);
-  const heard: string[] = [];
-  const agent = () => ({
-    busy: false,
-    ask: async (text: string) => { heard.push(text); return block({ action: "escalate", reason: "ไม่รู้ว่าใช้สีอะไร" }); },
-    say() {}, interrupt() {}, kill() {},
-  });
-  const server = createServer({ port: 0, token: "t", deps: { agent }, list: async () => [] });
+  const server = createServer({ port: 0, token: "t", list: async () => listed(s.repo, "cli1"), idleMs: 0 });
+  const claude = terminal(server.port, s.repo, () => block({ action: "escalate", reason: "ไม่รู้ว่าใช้สีอะไร" }));
   const task = store.addTask(p, { title: "ทาสี", source: "web", team: autoTeam(), auto: true });
-  return { server, task, heard, now: () => store.findTask(task.id)! };
+  return { server, task, heard: claude.heard, now: () => store.findTask(task.id)! };
 }
-
 test("a stuck card is retried twice on its own, then left for a person", async () => {
   const b = await board(true);
   try {

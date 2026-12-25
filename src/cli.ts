@@ -1,13 +1,15 @@
 // งานที่ claude ใน terminal ทำ: มันเป็น Orchestrator และแตก subagent ให้คุณดู ส่วน stili ตรวจ commit และเปิด PR
+import { join } from "node:path";
 import { openFound } from "./cards";
 import { PLAN_FORMAT, planPath, REVIEWER, WORKER } from "./gate";
-import { settleCard } from "./batch";
+import { decisions, settleCard } from "./batch";
 import * as git from "./git";
 import { blockedCommand } from "./guard";
+import { goalBrief, judge, looping, unplanned } from "./loop";
 import { extras, INTERVIEW, WAIT, WAIT_RULE } from "./prompts";
-import { runShell, type Deps } from "./runner";
+import { runShell, type Deps } from "./shell";
 import * as store from "./store";
-import { parseVerdict, WORKER_ROLES } from "./verdict";
+import { parseReview, parseVerdict, WORKER_ROLES } from "./verdict";
 import { decide, rejoin } from "./waiting";
 
 const MAX_CHECKS = 3;
@@ -35,6 +37,16 @@ ${PLAN_FORMAT}
 - worker เสร็จแล้วให้ตรวจด้วย subagent_type "${REVIEWER}", model "${store.config().reviewerModel}", description "ตรวจ w1" บอก accept และ path ไม่ผ่านให้สร้าง worker w1 ใหม่แก้ตามเหตุผล ไม่ผ่าน 3 ครั้งให้ escalate
 - ปิดงานได้ต่อเมื่อทุกงานย่อยผ่านการตรวจแล้ว ห้ามใช้ agent ชนิดอื่นหรือ teammate`;
 
+/** สั่งให้สร้างผู้ตรวจเป้าหมาย ใช้ทั้งในคำสั่งงานแรกและตอนที่ปิดงานโดยยังไม่มีผลตรวจ */
+const askGoal = () => `${REVIEWER}, model "${store.config().reviewerModel}", description "ตรวจ goal"`;
+
+const reach = (p: store.Project, t: store.Task) => `
+- ก่อนวางแผนอ่านบทเรียนใน ${join(p.path, ".stili", "memory.md")} ถ้ามี
+- เมื่อทุกงานย่อยผ่านแล้ว ก่อนตอบ done ให้สร้าง ${askGoal()} คำสั่งคือข้อความระหว่าง <goal> ทั้งก้อนแบบคำต่อคำ (ไม่ต้องใส่แท็ก) ต่อด้วย path โฟลเดอร์งาน ${t.ws?.dir ?? p.path} และข้อความที่ผู้ใช้สั่งเพิ่มภายหลังถ้ามี
+<goal>
+${goalBrief(t, "ดู git log และ git diff ในโฟลเดอร์งาน")}
+</goal>`;
+
 const loose = () => `- คุณคือ Orchestrator: อ่านโค้ด แบ่งงาน แล้วใช้ Agent tool สร้าง subagent ทำแต่ละส่วน พร้อมกันไม่เกิน ${store.teamSize()} ตัว ตั้ง parameter model ของ Agent tool เป็น "${store.config().workerModel}" ตั้ง description ว่า "ลูกทีม 1: <งาน>" ห้ามให้สองตัวแก้ไฟล์เดียวกัน และบอก path เต็มของโฟลเดอร์งานในคำสั่งของทุกตัว
 - ทำครบแล้วใช้ subagent อีกตัว description "ผู้ตรวจ" ตั้ง parameter model เป็น "${store.config().reviewerModel}" ตรวจเทียบกับคำสั่งงานโดยรันและอ่านผลจริง ไม่ผ่านให้แก้`;
 
@@ -47,8 +59,8 @@ ${t.body}${extras(t)}
 
 # วิธีทำ
 - ${where(t.ws)}
-- อย่าใช้ arctri spawn/worktree/merge ในงานนี้ stili เปิด worktree และรวมงานให้เอง
-${t.orchestrated && !t.syncing ? orchestrate(t.ws?.dir ?? p.path) : loose()}${t.interview ? `\n- ${INTERVIEW}` : ""}
+- สร้าง subagent แบบ background (run_in_background: true) เสมอ แล้วรอรายงาน ผู้ใช้คุยกับแชตนี้และสั่งจากบอร์ดได้ระหว่างนั้น
+${t.orchestrated && !t.syncing ? orchestrate(t.ws?.dir ?? p.path) + (looping(t) ? reach(p, t) : "") : loose()}${t.interview ? `\n- ${INTERVIEW}` : ""}
 - เรื่องที่เดาได้ให้เดาแล้วบอกใน summary
 
 ${ending}`;
@@ -56,10 +68,12 @@ ${ending}`;
 
 /** คำสั่งงานให้ session ที่ยังไม่เคยเห็นการ์ดใบนี้ ซึ่งเคยเริ่มไปแล้ว */
 export function resume(p: store.Project, t: store.Task, more: string): string {
+  // ตัวใหม่ไม่เคยเห็นผลตรวจ ถ้ารอบใหม่ยังไม่ได้วางแผนต้องบอกซ้ำ
+  const missing = looping(t) ? unplanned(t) : null;
   return `${brief(p, t)}
 
 # งานนี้เคยเริ่มแล้ว
-ดู git status และ git log ในโฟลเดอร์งานก่อน แล้วทำต่อจากที่ค้าง${t.summary?.result ? `\nคำตอบล่าสุด:\n${t.summary.result.slice(-1500)}` : ""}${more ? `\n\n${more}` : ""}`;
+ดู git status และ git log ในโฟลเดอร์งานก่อน แล้วทำต่อจากที่ค้าง${t.summary?.result ? `\nคำตอบล่าสุด:\n${t.summary.result.slice(-1500)}` : ""}${missing ? `\n\n${missing}` : ""}${more ? `\n\n${more}` : ""}`;
 }
 
 /** ข้อความต่อจากเดิม session อาจผ่านงานอื่นมาแล้ว จึงบอกโฟลเดอร์ซ้ำ */
@@ -71,6 +85,8 @@ interface Context {
   changed: () => void;
   notify: (text: string) => void;
   say: (sessionId: string, text: string) => void;
+  /** ผู้ตรวจเป้าหมายตัวล่าสุดที่จบหลังงานรอบล่าสุด */
+  judged?: (sessionId: string) => { agent: string; report: string } | null;
 }
 
 /** อ่านคำตอบที่จบรอบใน terminal แล้วย้ายการ์ดตามผล */
@@ -134,6 +150,12 @@ export async function settle(ctx: Context, task: store.Task, last: string): Prom
     const results: string[] = [];
     let checks = task.checks;
     const ws = task.ws;
+    // จำก่อนรันคำสั่งตรวจ ไฟล์ที่คำสั่งตรวจทิ้งไว้ไม่นับเป็นความคืบหน้า
+    let tree = "";
+    if (ws?.branch && looping(task)) {
+      tree = await git.tree(ws);
+      if (!still()) return;
+    }
     if (ws?.branch) {
       const given = ((v as { checks?: unknown }).checks ?? []) as unknown[];
       // ของรอบก่อนด้วย ตอนแก้ PR claude อาจไม่ส่งมาซ้ำ
@@ -149,6 +171,36 @@ export async function settle(ctx: Context, task: store.Task, last: string): Prom
         return;
       }
     }
+    let loops: store.Task["loops"];
+    const current = store.findTask(task.id);
+    if (current?.orchestrated && looping(current)) {
+      const found = ctx.judged?.(sid!);
+      const fresh = found && !current.loops?.some((l) => l.agent === found.agent);
+      const verdict = fresh ? parseReview(found.report) : null;
+      if (!verdict) {
+        const reason = "ยังไม่มีผลตรวจ goal";
+        // คำสั่งตรวจอาจใช้ round ไปแล้ว ครั้งแรกของแต่ละรอบเป้าหมายจึงเริ่มนับใหม่ ได้ครั้งเดียวจึงไม่วน
+        const asked = current.loops?.length ?? 0;
+        const round = current.goalAsked === asked ? task.round + 1 : 1;
+        if (round >= MAX_CHECKS) return stuck(reason, "cli");
+        if (move({ status: "running", round, goalAsked: asked, awaiting: undefined }))
+          ctx.say(sid!, again(p, task, `ยังปิดงานไม่ได้ ${reason} ให้สร้าง ${askGoal()} ด้วยคำสั่งด้านล่างทั้งก้อน แล้วค่อยตอบ done\n\n${goalBrief(current, v.summary)}`));
+        return;
+      }
+      // รอบหน้าเทียบกับสภาพหลังคำสั่งตรวจ ของที่มันทิ้งไว้จึงไม่ดูเหมือนทีมทำเพิ่ม
+      const after = await git.tree(ws!);
+      if (!still()) return;
+      const r = judge(p, store.findTask(task.id)!, verdict, tree, found!.agent, after);
+      loops = r.loops;
+      if (r.next === "stop") return stuck(r.text, "cli", { loops });
+      if (r.next === "again") {
+        if (move({ status: "running", round: 0, awaiting: undefined, reason: undefined, loops }))
+          ctx.say(sid!, again(p, task, `${r.text} เขียนแผนใหม่ที่ .stili/plan.json โดยงานใหม่ใช้ id ไม่ซ้ำของเดิม คงงานที่ผ่านแล้วไว้ในแผน`));
+        return;
+      }
+      // บันทึกก่อน เพื่อให้ PR แสดงรอบที่ทำมา
+      if (!move({ loops })) return;
+    }
     const done = { syncing: false, summary: summary(v.summary), results, checks, awaiting: undefined, reason: undefined };
     let patch: Partial<store.Task> = { ...done, status: "done" };
     const batched = !!ws?.branch && !task.prUrl && store.batching(p);
@@ -159,7 +211,7 @@ export async function settle(ctx: Context, task: store.Task, last: string): Prom
           `## ทำอะไร\n${v.summary}`,
           `## ผลตรวจ (stili รันเอง)\n${results.map((r) => `- ${r}`).join("\n") || "- ไม่มีคำสั่งตรวจในโปรเจกต์นี้"}`,
           `## ความเสี่ยงและการย้อน\n${v.risk ?? "ไม่ได้ระบุ"}\n\nย้อนได้ด้วยการ revert PR นี้`,
-        ].join("\n\n");
+        ].join("\n\n") + decisions(store.findTask(task.id)!);
         if (!still()) return;
         patch = { ...done, status: "pr", prUrl: await (ctx.deps.openPr ?? git.openPr)(ws, task, v.title, body) };
       }

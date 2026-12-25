@@ -1,14 +1,12 @@
 // คำสั่งดูและคุมบอร์ดจาก terminal เป็น client ของ server ตัวเดียวกับหน้าเว็บ
 type Info = { port: number; token: string };
 
-export const HELP = `  work [option ของ claude]        เปิด claude เป็นคนงานในแท็บนี้
-  ls [-w] [-a]                    การ์ดและคำขอที่รอ (-w อัปเดตสด, -a รวมที่ปิดแล้ว)
+export const HELP = `  ls [-w] [-a]                    การ์ดและคำขอที่รอ (-w อัปเดตสด, -a รวมที่ปิดแล้ว)
   add "ชื่อการ์ด" ["รายละเอียด"]      เพิ่มลง Backlog ของโปรเจกต์ในโฟลเดอร์นี้
   start|stop|done <key>           เข้าคิว / หยุด / ปิดการ์ด
-  say <key> "ข้อความ"               สั่งต่อ
-  asks · yes <n> · no <n> [เหตุผล]   ดูและตอบคำขอสิทธิ์`;
+  say <key> "ข้อความ"               สั่งต่อ`;
 
-const COMMANDS = ["ls", "start", "stop", "done", "say", "asks", "yes", "no", "add"];
+const COMMANDS = ["ls", "start", "stop", "done", "say", "add"];
 /** `add` ที่ไม่มีชื่อการ์ดอ่านจาก stdin และ `stop` เฉย ๆ คือปิด server เป็นของเดิม */
 export const has = (cmd: string | undefined, args: string[]) =>
   COMMANDS.includes(cmd ?? "") && !((cmd === "add" || cmd === "stop") && !args.length);
@@ -26,43 +24,26 @@ async function call(info: Info, path: string, body?: object): Promise<any> {
   return data;
 }
 
-/** คำขอทั้งหมด พร้อมเลขที่พิมพ์ตอบได้ ซึ่งไม่เปลี่ยนเมื่อมีคำขอใหม่ */
-function asks(s: any) {
-  const key = (sid: string) => s.tasks.find((t: any) => t.session === sid && t.status === "running")?.key ?? "terminal";
-  return [
-    ...s.terminals.questions.map((q: any) => ({ n: q.id.slice(1), path: "/api/term/answer", id: q.id, who: key(q.sessionId), tool: q.tool, input: q.input, note: q.note })),
-    ...Object.entries(s.running).flatMap(([taskId, r]: [string, any]) => r.questions.map((q: any) => {
-      const who = s.tasks.find((t: any) => t.id === taskId)?.key ?? taskId;
-      return { n: `${who}.${q.id.split("-").pop()}`, path: "/api/answer", id: q.id, who, tool: q.tool, input: q.input, note: q.note };
-    })),
-  ];
-}
-
-const askLine = (q: any) =>
-  `  [${q.n}] ${q.who} ขอใช้ ${q.tool}: ${String(q.input?.command ?? q.input?.file_path ?? q.input?.questions?.[0]?.question ?? JSON.stringify(q.input)).slice(0, 200)}${q.note ? `\n       ${q.note}` : ""}`;
-
 function board(s: any, all: boolean): string {
   const out: string[] = [];
-  const workers = s.terminals.sessions.filter((x: any) => x.worker);
+  if (s.lowDisk !== undefined) out.push(`พื้นที่เหลือ ${s.lowDisk} GB จึงยังไม่เริ่มการ์ดใหม่`);
   for (const p of s.projects) {
     const list = s.tasks.filter((t: any) => t.projectId === p.id && (all || t.status !== "closed"));
-    const mine = workers.filter((w: any) => w.projectId === p.id);
-    if (!list.length && !mine.length) continue;
-    out.push(`${p.name}  (คนงาน ${mine.length})`);
+    const mine = s.terminals.sessions.filter((x: any) => x.projectId === p.id);
+    if (!list.length) continue;
+    out.push(`${p.name}  (claude ${mine.length})`);
     if (p.batch) out.push(`  PR รวม: ${p.batch.prUrl ?? `ยังไม่เปิด (${p.batch.branch})`}${p.batch.error ? `  — ${p.batch.error.split("\n")[0]}` : ""}`);
     for (const t of list) {
-      const worker = mine.findIndex((w: any) => w.sessionId === t.session);
-      const where = t.status === "running" ? (worker >= 0 ? `คนงาน ${worker + 1}` : t.session ? "terminal" : "เบื้องหลัง")
-        : t.status === "queued" && s.settings.run === "tabs" && !t.background && mine.length ? "รอคนงานว่าง"
+      const where = t.status === "running" ? "terminal"
+        : t.status === "queued" && !mine.length ? "รอเปิด claude ในโปรเจกต์นี้"
         : t.prUrl ?? t.reason?.split("\n")[0] ?? "";
       const steps = t.status === "running" || t.status === "escalated" ? (t.steps ?? []).map((x: any) => `${x.id} ${MARK[x.status]}`).join(" ") : "";
-      const now = t.status === "running" ? s.running[t.id]?.now : undefined;
       out.push(`  ${t.key.padEnd(8)} ${STATUS[t.status].padEnd(8)} ${t.title.split("\n")[0].slice(0, 50)}${where ? `  — ${where}` : ""}${steps ? `  [${steps}]` : ""}`);
-      if (now) out.push(`           ⏳ ${now}`);
+      const agents = t.status === "running" ? mine.find((x: any) => x.sessionId === t.session)?.agents ?? [] : [];
+      for (const a of agents.filter((x: any) => x.status === "doing"))
+        out.push(`             ${a.parent ? "  └ " : ""}◐ ${a.title.slice(0, 40)}${a.activity ? `  ${a.activity}` : ""}`);
     }
   }
-  const waiting = asks(s);
-  if (waiting.length) out.push("", `คำขอที่รอคุณ (ตอบด้วย stili yes <n> หรือ no <n>)`, ...waiting.map(askLine));
   return out.join("\n") || "ยังไม่มีการ์ด";
 }
 
@@ -83,14 +64,6 @@ export async function run(cmd: string, args: string[], info: Info | null): Promi
     return console.log(`เพิ่มลง Backlog แล้ว ${t.key}: ${t.title}`);
   }
   const s = await state();
-  if (cmd === "asks") return console.log(asks(s).map(askLine).join("\n") || "ไม่มีคำขอที่รอ");
-  if (cmd === "yes" || cmd === "no") {
-    const q = asks(s).find((x) => x.n.toLowerCase() === args[0]?.toLowerCase());
-    if (!q) throw new Error("ไม่พบคำขอเลขนี้ ดูด้วย stili asks");
-    if (q.tool === "AskUserQuestion") throw new Error("คำถามแบบตัวเลือก ตอบในแท็บคนงานหรือหน้าเว็บ");
-    await call(info, q.path, { id: q.id, allow: cmd === "yes", message: args.slice(1).join(" ") || undefined });
-    return console.log(`${cmd === "yes" ? "อนุมัติ" : "ไม่อนุมัติ"}แล้ว`);
-  }
   // key ซ้ำข้ามโปรเจกต์ได้ โปรเจกต์ของโฟลเดอร์นี้มาก่อน
   const found = s.tasks.filter((t: any) => t.key.toLowerCase() === args[0]?.toLowerCase());
   const here = s.projects.find((p: any) => process.cwd() === p.path || process.cwd().startsWith(`${p.path}/`));

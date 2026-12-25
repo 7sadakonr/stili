@@ -20,7 +20,19 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Agent|Bash|Edit|Write|NotebookEdit|mcp__.*arctri.*",
+        "matcher": "Agent|TaskStop|SubagentHandback|Bash|Edit|Write|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bun \"${CLAUDE_PLUGIN_ROOT}/bin/stili.ts\" hook",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Agent",
         "hooks": [
           {
             "type": "command",
@@ -92,7 +104,7 @@
           {
             "type": "command",
             "command": "bun \"${CLAUDE_PLUGIN_ROOT}/bin/stili.ts\" hook",
-            "timeout": 3600
+            "timeout": 60
           }
         ]
       }

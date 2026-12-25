@@ -2,6 +2,7 @@
 // Orchestrator เขียนแผนและสร้าง worker, worker แตกทีมย่อยได้หนึ่งชั้น, reviewer ตรวจ
 import { join, resolve } from "node:path";
 import { blockedCommand } from "./guard";
+import { looping } from "./loop";
 import { refusal } from "./policy";
 import type { HookInput, Spawn, Sub } from "./sessions";
 import type * as store from "./store";
@@ -26,14 +27,6 @@ export function gate(job: Job, input: HookInput, agents: Sub[], pending: Spawn[]
   const main = !input.agent_id;
   const place = job.task.place;
 
-  // MCP ของ Arctri ห้ามเฉพาะตัวที่เปิด รวม ลบ หรือสั่ง agent ตัวที่อ่านหรือรายงานใช้ได้
-  if (tool.startsWith("mcp__")) {
-    const at = tool.lastIndexOf("__");
-    const name = tool.slice(at + 2);
-    return tool.slice(5, at).includes("arctri") && /^(space_(create|send|merge|delete)|agent_(spawn|send|close))$/.test(name)
-      ? { deny: `arctri ${name} ข้ามการตรวจของ stili ระหว่างงานจากบอร์ด ใช้ ${WORKER} แทน` } : null;
-  }
-
   if (tool === "Bash") {
     const why = blockedCommand(String(given.command ?? ""), { root: job.root, place });
     return why ? { deny: why } : null;
@@ -56,6 +49,8 @@ export function gate(job: Job, input: HookInput, agents: Sub[], pending: Spawn[]
 
   if (tool !== "Agent" || !job.orchestrate) return null;
   const type = String(given.subagent_type ?? "");
+  // worker แบบรอผลจะกันแชตหลักไว้ ทั้งคุณและ stili ส่งอะไรเข้าไปไม่ได้
+  if (main && given.run_in_background === false) return { deny: "สร้าง agent แบบ background (run_in_background: true) ให้แชตว่างรับคำสั่ง" };
   if (given.name) return { deny: "ห้ามสร้าง teammate อย่าใส่ name ใช้ subagent เท่านั้น" };
   const busy = (list: (Sub | Spawn)[]) => list.filter((a) => !("status" in a) || a.status === "doing");
   const running = busy([...agents, ...pending]);
@@ -71,6 +66,12 @@ export function gate(job: Job, input: HookInput, agents: Sub[], pending: Spawn[]
   if (type !== WORKER && type !== REVIEWER) return { deny: `Orchestrator สร้างได้เฉพาะ ${WORKER} และ ${REVIEWER}` };
   const steps = job.task.steps ?? [];
   if (!steps.length) return { deny: `เขียนแผนลง ${planPath(job.root)} ก่อน` };
+  // ผู้ตรวจเป้าหมายตรวจทั้งการ์ด ไม่ผูกกับงานย่อย
+  if (type === REVIEWER && stepOf(String(given.description ?? "")) === "goal" && looping(job.task)) {
+    // ผล pass จากงานครึ่งเดียวจะเปิด PR ได้ จึงต้องรอครบทุกชิ้น
+    const left = steps.filter((s) => s.status !== "done").map((s) => s.id);
+    return left.length ? { deny: `ตรวจ goal ต้องรอ ${left.join(", ")} ผ่านการตรวจก่อน` } : null;
+  }
   const step = steps.find((s) => s.id === stepOf(String(given.description ?? "")));
   if (!step) return { deny: `description ต้องขึ้นต้นด้วย id งานในแผน: ${steps.map((s) => s.id).join(", ")}` };
   if (type === REVIEWER) return null;

@@ -50,13 +50,15 @@ h2>.m{display:inline}
 .ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}
 .step{font-size:13px}.step.done{color:var(--ok)}.step.doing{color:var(--acc)}.step.failed{color:var(--bad)}
 .row{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}
-dialog{margin:auto;border:1px solid var(--line);border-radius:8px;padding:16px;width:min(640px,94vw);max-height:90vh;overflow:auto;background:var(--panel);color:var(--ink)}
-dialog label{display:block;margin-bottom:10px}
-dialog label>*{display:block;width:100%}
-menu{display:flex;gap:8px;justify-content:flex-end;margin-top:10px}
-fieldset{border:1px solid var(--line);border-radius:6px;padding:8px 10px;margin-bottom:10px}
-legend{padding:0 4px;font-size:12px;color:var(--mute)}
-.cols{display:grid;grid-template-columns:1fr 1fr;gap:0 10px}
-dialog label.inline{display:inline-flex;gap:6px;align-items:center;margin:0 14px 0 0}
-dialog label.inline>*{display:inline;width:auto}
+button.small{font-size:12px;padding:1px 8px;flex:none}
+.agent,.stepRow{display:flex;gap:6px;align-items:baseline;font-size:13px;padding:2px 0}
+.agent.child{padding-left:20px}
+.agent .who{flex:none;max-width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}
+.agent button.who{border:0;background:none;padding:0;text-decoration:underline dotted}
+.agent .what{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--mute);font-size:12px}
+.agent .what.warn{color:var(--warn)}
+.dot.doing{color:var(--acc)}.dot.done{color:var(--ok)}.dot.quiet{color:var(--warn)}.dot.failed{color:var(--bad)}.dot.stopped{color:var(--mute)}
+.agentDetail{margin:2px 0 6px 20px;border-left:2px solid var(--line);padding-left:8px}
+.agentDetail pre{font-size:11px;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--mute)}
+.stepRow .step{flex:1;min-width:0}
 @media (max-width:900px){body{height:auto;min-height:100vh}main,main:has(#panel:not([hidden])){grid-template-columns:minmax(0,1fr);grid-template-rows:none}#board{grid-template-columns:minmax(0,1fr);grid-template-rows:none}.cards{max-height:50vh}}

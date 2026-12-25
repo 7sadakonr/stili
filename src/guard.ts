@@ -113,8 +113,6 @@ export function blockedCommand(input: string, ctx: GuardContext, depth = 0): str
     if (name === "sudo" || name === "doas") return "ใช้สิทธิ์ผู้ดูแลระบบ";
     if (/^(mkfs.*|diskutil|shutdown|reboot|killall|pkill)$/.test(name)) return `คำสั่งระบบ ${name}`;
     if (name === "dd" && rest.some((a) => a.startsWith("of=") && !writable(a.slice(3), ctx, cwd))) return "dd เขียนนอกโฟลเดอร์งาน";
-    // Arctri เปิด agent และรวมเข้า main ได้เอง ข้ามการตรวจและ PR ของ stili
-    if (name === "arctri" && /^(spawn|merge|discard|send|close)$/.test(rest[0] ?? "")) return `arctri ${rest[0]} ข้ามการตรวจของ stili ระหว่างงานจากบอร์ด`;
     if (name === "git") { const why = git(rest, ctx, cwd); if (why) return why; }
     if (name === "gh") {
       const [a, b] = rest;

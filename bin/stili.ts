@@ -1,7 +1,6 @@
 #!/usr/bin/env bun
-import { existsSync, openSync, mkdirSync, unlinkSync } from "node:fs";
+import { openSync, mkdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { fromEnv } from "../src/arctri";
 import * as store from "../src/store";
 import * as tty from "../src/tty";
 
@@ -34,7 +33,8 @@ async function ensureServer(extra: string[] = []): Promise<Info> {
 /** ก่อนใช้เครื่องมือ ส่งเฉพาะที่กฎต้องดู เนื้อไฟล์ส่งเฉพาะแผนของ Orchestrator */
 const before = (g: any = {}) => ({
   description: g.description, subagent_type: g.subagent_type, model: g.model, name: g.name, command: g.command,
-  file_path: g.file_path, notebook_path: g.notebook_path,
+  file_path: g.file_path, notebook_path: g.notebook_path, task_id: g.task_id, run_in_background: g.run_in_background,
+  message: g.message?.slice?.(-6000),
   content: /[\\/]\.stili[\\/]plan\.json$/.test(g.file_path ?? "") ? g.content : undefined,
 });
 
@@ -61,18 +61,18 @@ async function hook() {
       source: i.source, tool_name: i.tool_name,
       tool_input: i.hook_event_name === "PreToolUse" ? before(i.tool_input) : i.tool_input,
       orchestrates: true,
-      worker: process.env.STILI_WORKER === "1",
-      arctri: fromEnv(process.env),
       // บล็อกสรุปผลอยู่ท้ายคำตอบ จึงเก็บจากท้าย
       last_assistant_message: i.last_assistant_message?.slice(-6000),
       agent_type: i.agent_type,
+      tool_response: i.tool_response?.agentId ? { agentId: i.tool_response.agentId } : undefined,
       background_tasks: i.background_tasks?.map((t: any) => ({ type: t.type, status: t.status })),
       tool: used && `${used.tool_name} ${used.tool_input?.file_path?.split("/").pop() ?? used.tool_input?.command ?? used.tool_input?.pattern ?? ""}`.slice(0, 80),
       prompt: i.prompt?.slice(0, 2000),
       edited: i.tool_calls?.some((c: any) => /^(Edit|Write|NotebookEdit)$/.test(c.tool_name)),
       config_dir: process.env.CLAUDE_CONFIG_DIR ?? "",
     }),
-    signal: AbortSignal.timeout(i.hook_event_name === "PermissionRequest" ? 3_500_000 : 4000),
+    // Permission agent ใช้เวลาตัดสินได้ถึง 20 วินาที
+    signal: AbortSignal.timeout(i.hook_event_name === "PermissionRequest" ? 30_000 : 4000),
     timeout: false,
   } as RequestInit);
   let { output } = (await res.json()) as { output?: object | null };
@@ -92,7 +92,7 @@ async function wake() {
       const res = await fetch(`http://127.0.0.1:${info.port}/api/wake`, {
         method: "POST",
         headers: { authorization: `Bearer ${info.token}`, "content-type": "application/json" },
-        body: JSON.stringify({ orchestrates: true, worker: process.env.STILI_WORKER === "1", arctri: fromEnv(process.env), hook_event_name: i.hook_event_name, session_id: i.session_id, cwd: i.cwd, config_dir: process.env.CLAUDE_CONFIG_DIR ?? "" }),
+        body: JSON.stringify({ orchestrates: true, hook_event_name: i.hook_event_name, session_id: i.session_id, cwd: i.cwd, config_dir: process.env.CLAUDE_CONFIG_DIR ?? "" }),
         signal: AbortSignal.timeout(280_000),
       });
       if (res.ok) {
@@ -107,38 +107,11 @@ async function wake() {
   }
 }
 
-/** เปิด claude ตัวจริงในแท็บนี้ให้เป็นคนงานของบอร์ด */
-async function work(extra: string[]) {
-  const p = store.addProject(process.cwd(), { gitOnly: true });
-  await ensureServer();
-  const env = Object.fromEntries(Object.entries(process.env).filter(
-    ([k, v]) => v !== undefined && k !== "STILI_AGENT" && !(process.env.CLAUDECODE && (k === "CLAUDECODE" || k.startsWith("CLAUDE_CODE_"))),
-  )) as Record<string, string>;
-  env.STILI_WORKER = "1";
-  const only = store.account();
-  if (only === "") delete env.CLAUDE_CONFIG_DIR;
-  else if (only) env.CLAUDE_CONFIG_DIR = only;
-  store.rememberConfigDir(env.CLAUDE_CONFIG_DIR ?? "");
-  // Arctri ติด hook ของตัวเองผ่านฟังก์ชัน claude ใน shell ซึ่งเราไม่ได้เรียกผ่าน
-  const arctri = [
-    ...(env.ARCTRI_CLAUDE_SETTINGS && existsSync(env.ARCTRI_CLAUDE_SETTINGS) ? ["--settings", env.ARCTRI_CLAUDE_SETTINGS] : []),
-    ...(env.ARCTRI_CLAUDE_SETTINGS && env.ARCTRI_MCP_CONFIG ? [`--mcp-config=${env.ARCTRI_MCP_CONFIG}`] : []),
-    ...(env.ARCTRI_CLAUDE_SETTINGS && env.ARCTRI_PLUGIN_DIR && existsSync(env.ARCTRI_PLUGIN_DIR) ? [`--plugin-dir=${env.ARCTRI_PLUGIN_DIR}`] : []),
-  ];
-  console.log(`stili: คนงานของ ${p.name} การ์ดในคิวจะเข้ามาที่แท็บนี้ (ออกด้วย /exit)`);
-  const child = Bun.spawn([process.env.STILI_CLAUDE ?? "claude", "--permission-mode", "acceptEdits", ...arctri, ...extra], { env, stdio: ["inherit", "inherit", "inherit"] });
-  // Ctrl+C เป็นของ claude
-  process.on("SIGINT", () => {});
-  process.exit(await child.exited);
-}
-
 async function main([cmd, ...args]: string[]) {
   if (cmd === "hook") {
     await hook().catch(() => {});
   } else if (cmd === "wake") {
     await wake().catch(() => {});
-  } else if (cmd === "work") {
-    await work(args);
   } else if (tty.has(cmd, args)) {
     await tty.run(cmd!, args, await alive());
   } else if (cmd === "serve") {
@@ -158,14 +131,12 @@ async function main([cmd, ...args]: string[]) {
     console.log(link(info));
     if (!args.includes("--no-browser")) Bun.spawn([process.platform === "darwin" ? "open" : "xdg-open", link(info)]);
   } else if (cmd === "run") {
-    // stdin: บรรทัดแรกชื่อทีม บรรทัดสองหัวข้อ ที่เหลือรายละเอียด
-    const [name = "", title = "", ...rest] = (await Bun.stdin.text()).trim().split("\n");
-    const { autoTeam, team, teams } = await import("../src/teams");
-    const auto = name.trim() === "auto";
-    const picked = auto ? autoTeam() : team(name.trim());
-    if (!picked) throw new Error(`ไม่พบทีม "${name.trim()}" ใช้ auto หรือ: ${teams().map((t) => t.name).join(", ")}`);
-    const t = store.addTask(store.addProject(process.cwd()), { title, body: rest.join("\n").trim(), source: "cli", team: picked, auto });
-    console.log(`เข้าคิวแล้ว ${t.id}: ${t.title} (${picked.name}, ${t.place === "folder" ? "โฟลเดอร์จริง" : "worktree แยก"})`);
+    // stdin: บรรทัดแรกหัวข้อ ที่เหลือรายละเอียด
+    const [title = "", ...rest] = (await Bun.stdin.text()).trim().split("\n");
+    const { autoTeam } = await import("../src/teams");
+    const p = store.addProject(process.cwd());
+    const t = store.addTask(p, { title, body: rest.join("\n").trim(), source: "cli", team: autoTeam(), auto: true });
+    console.log(`เข้าคิวแล้ว ${store.taskKey(p, t)}: ${t.title} (${t.place === "folder" ? "โฟลเดอร์จริง" : "worktree แยก"}) การ์ดจะเข้า claude ที่เปิดอยู่เมื่อว่าง`);
     if (!(await alive())) console.log("server ยังไม่เปิด ใช้ /stili:web เพื่อให้เริ่มทำงาน");
   } else if (cmd === "add") {
     // stdin: บรรทัดแรกชื่อการ์ด ที่เหลือรายละเอียด ลง Backlog ของโปรเจกต์ที่โฟลเดอร์นี้อยู่
@@ -188,13 +159,11 @@ async function main([cmd, ...args]: string[]) {
       console.log(`เพิ่มลง Backlog แล้ว ${store.taskKey(p, t)}: ${t.title} (server ยังไม่เปิด ใช้ /stili:web)`);
     }
   } else if (cmd === "status") {
-    const { teams } = await import("../src/teams");
     console.log((await alive()) ? "server: เปิดอยู่" : "server: ปิดอยู่");
-    console.log(`ทีม: ${teams().map((t) => t.name).join(", ")}`);
     for (const p of store.projects()) {
       console.log(`\n${p.name} (${p.path})`);
       for (const t of store.tasks(p).slice(-15))
-        console.log(`  ${t.status.padEnd(9)} [${t.team.name}] ${t.title}${t.prUrl ? ` ${t.prUrl}` : t.reason ? ` — ${t.reason}` : t.ws?.branch ? ` (${t.ws.branch})` : ""}`);
+        console.log(`  ${t.status.padEnd(9)} ${t.title}${t.prUrl ? ` ${t.prUrl}` : t.reason ? ` — ${t.reason}` : t.ws?.branch ? ` (${t.ws.branch})` : ""}`);
     }
   } else if (cmd === "stop" && !args.length) {
     const info = await alive();

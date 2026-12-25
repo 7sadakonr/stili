@@ -21,7 +21,7 @@ export interface Step {
   slot?: number;
   /** งานใน terminal: บทบาทในแผน สิ่งที่รออยู่ และทีมย่อยของ worker */
   role?: string; note?: string;
-  team?: { id: string; role: string; title: string; status: "doing" | "done"; model?: string }[];
+  team?: { id: string; role: string; title: string; status: "doing" | "done" | "stopped"; model?: string }[];
 }
 export interface Task {
   /** จำนวนครั้งที่ stili ลองใหม่เอง และเหตุผลที่ติดในแต่ละครั้ง */
@@ -84,8 +84,8 @@ export interface Task {
   /** รออะไรอยู่ใน "รอคุณ" */
   awaiting?: "cli";
   backlogAt?: number;
-  /** ให้ทีมเบื้องหลังทำ ไม่ส่งเข้า terminal */
-  background?: boolean;
+  /** จำนวนครั้งที่ agent ของการ์ดเงียบจนต้องสั่งเริ่มใหม่ */
+  stalls?: number;
   /** stili เลือก claude ใน terminal ให้เอง เริ่มใหม่แล้วเลือกใหม่ได้ */
   routed?: boolean;
   /** claude ใน terminal ทำแบบ Orchestrator → worker และปิดงานได้เมื่อตรวจผ่านครบ */
@@ -102,6 +102,12 @@ export interface Task {
   unchanged?: boolean;
   /** ถูกส่งกลับมาแก้ตอนเข้า branch รวมกี่ครั้ง */
   batchFixes?: number;
+  /** ผลผู้ตรวจเป้าหมายแต่ละรอบ (src/loop.ts) */
+  loops?: { pass: boolean; reason: string; agent?: string; tree?: string; steps?: number }[];
+  /** รอบเป้าหมาย (จำนวน loops) ที่เคยสั่งให้สร้างผู้ตรวจแล้ว */
+  goalAsked?: number;
+  /** ข้อความสั่งเพิ่มจากผู้ใช้ */
+  asked?: string[];
 }
 /** รอบที่เปิดอยู่: การ์ดที่ผ่านตรวจเข้า branch นี้ แล้วจบด้วย PR เดียว */
 export interface Batch {
@@ -123,7 +129,6 @@ export interface Project { id: string; name: string; path: string; git?: boolean
   /** commit ของรอบที่ PR ถูกปิดโดยไม่ merge */
   rejected?: { task: string; commit: string }[] }
 export interface Config {
-  maxTasks: number; compact: number; summarizerModel: string;
   claudeConfigDir?: string;
   advisorModel: string;
   /** model ของลูกทีมที่ Orchestrator สร้าง */
@@ -131,16 +136,18 @@ export interface Config {
   reviewerModel: string;
   /** ลูกทีมที่ทำพร้อมกันได้ต่อหนึ่งงาน */
   teamSize: number;
-  /** "tabs": งานของทีม AI ไปที่แท็บ `stili work` เท่านั้น ไม่รันเบื้องหลังเอง */
-  run: "auto" | "tabs";
-  /** แท็บคนงานที่ stili เปิดเองใน Arctri ได้ต่อโปรเจกต์ 0 คือไม่เปิด */
-  arctriTabs: number;
+  /** agent เงียบนานเกินนี้ (นาที) ถือว่าค้าง 0 คือไม่ตรวจ */
+  stallMinutes: number;
+  /** พื้นที่ว่างต่ำกว่านี้ (GB) ไม่เริ่มการ์ดใหม่ 0 คือไม่ตรวจ */
+  minFreeGb: number;
   /** งานจากบอร์ดไม่ถามสิทธิ์ บล็อกเฉพาะที่กฎห้าม */
   allowAll: boolean;
   /** ไม่มีคนเฝ้า: ไม่รอคำตอบ และลองการ์ดที่ติดใหม่เองจนได้ PR */
   unattended: boolean;
   /** ค่าเริ่มต้นของโปรเจกต์ที่ไม่ได้ตั้งเอง: รวมการ์ดเป็น PR เดียว */
   batching: boolean;
+  /** รอบสูงสุดของ loop จนถึงเป้าหมาย 0 คือปิด */
+  maxLoops: number;
   /** model ของ Permission agent */
   permissionModel: string;
   /** เปิด claude ใน terminal แล้วเปิด server และเพิ่มโปรเจกต์ให้เอง */
@@ -153,10 +160,6 @@ export interface Config {
 
 export const home = () => process.env.STILI_HOME ?? join(homedir(), ".stili");
 
-/** แท็บ Arctri ที่ stili เปิดเอง เก็บแค่ id กับเวลา ห้ามเก็บ token */
-export const openedTabs = () => readJson<{ id: string; at: number }[]>(join(home(), "arctri.json"), []);
-export const addOpenedTab = (id: string) => writeJson(join(home(), "arctri.json"), [...openedTabs(), { id, at: Date.now() }].slice(-50));
-
 export function readJson<T>(file: string, fallback: T): T {
   if (!existsSync(file)) return fallback;
   return JSON.parse(readFileSync(file, "utf8")) as T;
@@ -168,7 +171,7 @@ export function writeJson(file: string, value: unknown) {
   renameSync(tmp, file);
 }
 
-const DEFAULTS: Config = { maxTasks: 4, compact: 400_000, summarizerModel: "haiku", advisorModel: "opus", workerModel: "sonnet", reviewerModel: "sonnet", teamSize: 3, permissionModel: "haiku", run: "tabs", arctriTabs: 2, allowAll: true, unattended: true, batching: true, configDirs: [""], autoStart: true };
+const DEFAULTS: Config = { advisorModel: "opus", workerModel: "sonnet", reviewerModel: "sonnet", teamSize: 3, permissionModel: "haiku", stallMinutes: 15, minFreeGb: 5, allowAll: true, unattended: true, batching: true, maxLoops: 5, configDirs: [""], autoStart: true };
 export function config(): Config {
   return { ...DEFAULTS, ...readJson<Partial<Config>>(join(home(), "config.json"), {}) };
 }
@@ -287,7 +290,7 @@ export const findTask = (tid: string) => allTasks().find((t) => t.id === tid);
 export interface NewTask {
   title: string; body?: string; source: Source; team: Team; place?: Place; interview?: boolean;
   auto?: boolean; priority?: number; blockedBy?: string[]; backlog?: boolean; session?: string;
-  goal?: boolean; openedBy?: Task["openedBy"]; background?: boolean;
+  goal?: boolean; openedBy?: Task["openedBy"];
 }
 export function addTask(p: Project, input: NewTask): Task {
   const title = input.title?.trim();
@@ -301,7 +304,7 @@ export function addTask(p: Project, input: NewTask): Task {
     auto: !!input.auto, session: input.session, priority: priority(input.priority), order: Date.now(), blockedBy: input.blockedBy ?? [],
     num: Math.max(0, ...list.map((x) => x.num!)) + 1,
     goal: input.goal, openedBy: input.openedBy,
-    backlogAt: input.backlog ? Date.now() : undefined, background: input.background,
+    backlogAt: input.backlog ? Date.now() : undefined,
   };
   writeJson(tasksFile(p), [...list, t]);
   return t;

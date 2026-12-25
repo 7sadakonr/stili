@@ -1,16 +1,14 @@
 import { expect, test, setDefaultTimeout } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { AgentOptions } from "../src/agent";
 import * as git from "../src/git";
 import { createServer } from "../src/server";
 import * as store from "../src/store";
 import { autoTeam } from "../src/teams";
-import { sandbox, sh } from "./fixtures";
+import { done, listed, sandbox, sh, terminal } from "./fixtures";
 
 setDefaultTimeout(30_000);
 
-const block = (v: object) => "```json\n" + JSON.stringify(v) + "\n```";
 const until = async (f: () => boolean) => { for (let i = 0; i < 400 && !f(); i++) await Bun.sleep(20); };
 const lines = (a: string, b = "two") => `${a}\n${"-\n".repeat(5)}${b}\n`;
 
@@ -25,32 +23,21 @@ async function prCard(p: store.Project, title: string, file: string, content: st
   return store.updateTask(task.id, { status: "pr", prUrl: `https://pr/${task.id}`, ws, ...extra });
 }
 
-async function setup(worker: (o: AgentOptions) => void = () => {}) {
+async function setup(work: (dir: string) => void = () => {}) {
   const s = sandbox();
+  store.saveConfig({ maxLoops: 0 });
   writeFileSync(join(s.repo, "cart.txt"), lines("one"));
   sh(s.repo, "git", "add", "-A");
   sh(s.repo, "git", "commit", "-qm", "cart", "-m", "Co-Authored-By: Claude <noreply@anthropic.com>");
   sh(s.repo, "git", "push", "-q", "origin", "main");
   const p = store.addProject(s.repo);
   const merged = new Set<string>();
-  const heard: string[] = [];
-  let turns = 0;
-  const agent = (o: AgentOptions) => ({
-    busy: false, say() {}, interrupt() {}, kill() {},
-    ask: async (text: string) => {
-      o.onSession?.(`s-${o.role}`);
-      if (o.role === "advisor") {
-        heard.push(text);
-        return block(turns++ % 2 === 0
-          ? { action: "assign", tasks: [{ id: "1", title: "แก้ conflict", accept: "ไม่มี marker", instructions: "แก้" }] }
-          : { action: "done", title: "แก้ conflict", summary: "รวมแล้ว" });
-      }
-      if (o.role === "reviewer") return block({ pass: true, reason: "ok" });
-      worker(o);
-      return "เสร็จ";
-    },
+  const app = createServer({ port: 0, token: "t", list: async () => listed(s.repo, "cli1"), idleMs: 0, deps: { merged: async (_p, t) => (merged.has(t.id) ? "merged" : "open") } });
+  const claude = terminal(app.port, s.repo, (_m, dir) => {
+    work(dir);
+    return done({ title: "แก้ conflict", summary: "รวมแล้ว" });
   });
-  const app = createServer({ port: 0, token: "t", list: async () => [], deps: { agent, merged: async (_p, t) => (merged.has(t.id) ? "merged" : "open") } });
+  const heard = claude.heard;
   /** ผู้ใช้กด merge PR ใน GitHub */
   const mergePr = (t: store.Task) => {
     sh(s.repo, "git", "merge", "-q", "--no-ff", "--no-edit", t.ws!.branch!);
@@ -64,7 +51,7 @@ async function setup(worker: (o: AgentOptions) => void = () => {}) {
 const current = (t: store.Task) => store.findTask(t.id)!;
 
 test("open PRs get the new main: clean ones are pushed, clashing ones are fixed by an agent, without rewriting history", async () => {
-  const t = await setup((o) => writeFileSync(join(o.cwd, "cart.txt"), lines("A and B")));
+  const t = await setup((dir) => writeFileSync(join(dir, "cart.txt"), lines("A and B")));
   try {
     const a = await prCard(t.p, "A", "cart.txt", lines("A"));
     const b = await prCard(t.p, "B", "cart.txt", lines("B"));
@@ -98,14 +85,14 @@ test("open PRs get the new main: clean ones are pushed, clashing ones are fixed 
     // agent รู้ว่าการ์ดอื่นกำลังแก้อะไร
     expect(t.heard[0]).toContain("other.txt");
     // การ์ดที่ไม่ชนไม่เรียก agent
-    expect(current(c).sessions).toEqual({});
+    expect(current(c).seenBy).toBeUndefined();
   } finally {
     t.app.stop();
   }
 }, 30_000);
 
 test("a failing check after merging sends the card back, and a switched-off project is left alone", async () => {
-  const t = await setup((o) => writeFileSync(join(o.cwd, "cart.txt"), lines("one", "fixed")));
+  const t = await setup((dir) => writeFileSync(join(dir, "cart.txt"), lines("one", "fixed")));
   try {
     const a = await prCard(t.p, "A", "need.txt", "x\n");
     // ผ่านก่อนรวม ล้มเมื่อมีไฟล์ของ A เว้นแต่จะแก้ cart.txt
