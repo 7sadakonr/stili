@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, symlinkSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { decide, safeCommand } from "../src/policy";
+import { tempDir } from "./tmp";
 
 test("safe commands run without asking", () => {
   for (const c of ["ls -la", "git status", "git diff --stat", "bun test cart", "npm run lint", "git add -A && git commit -m 'fix'", "bun test 2>&1 | tail -20"])
@@ -19,7 +19,7 @@ test("risky or unparseable commands ask", () => {
 });
 
 test("file tools are limited to the worktree and role", () => {
-  const root = mkdtempSync(join(tmpdir(), "stili-pol-"));
+  const root = tempDir("stili-pol-");
   symlinkSync("/etc", join(root, "out"));
   const w = { root, canEdit: true, place: "worktree" as const };
   expect(decide("Edit", { file_path: join(root, "a.ts") }, w)).toBe("allow");

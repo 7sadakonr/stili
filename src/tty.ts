@@ -1,4 +1,6 @@
 // คำสั่งดูและคุมบอร์ดจาก terminal เป็น client ของ server ตัวเดียวกับหน้าเว็บ
+import { diskWarning } from "./disk";
+
 type Info = { port: number; token: string };
 
 export const HELP = `  work [option ของ claude]        เปิด claude เป็นคนงานในแท็บนี้
@@ -71,9 +73,10 @@ export async function run(cmd: string, args: string[], info: Info | null): Promi
   const state = () => call(info, "/api/state");
   if (cmd === "ls") {
     const all = args.includes("-a");
-    if (!args.includes("-w")) return console.log(board(await state(), all));
+    const view = async () => [diskWarning(), board(await state(), all)].filter(Boolean).join("\n");
+    if (!args.includes("-w")) return console.log(await view());
     for (;;) {
-      const text = board(await state(), all);
+      const text = await view();
       process.stdout.write(`\x1b[2J\x1b[H${text}\n\n(Ctrl+C ออก)\n`);
       await Bun.sleep(2000);
     }
