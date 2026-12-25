@@ -1,6 +1,6 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { tempDir } from "./tmp";
 
 export const sh = (cwd: string, ...cmd: string[]) => {
   // cwd ว่างจะกลายเป็นโฟลเดอร์ของ repo จริงที่รันเทสต์อยู่ เคยมี commit หลุดเข้าไปแบบนั้น
@@ -14,7 +14,7 @@ export const sh = (cwd: string, ...cmd: string[]) => {
 // STILI_HOME ใช้ร่วมทั้งโปรเซส เทสต์ที่ timeout แล้วยังรันต่อจะไปเจอ home ของเทสต์ถัดไป
 // ไฟล์ที่ใช้ sandbox จึงต้องตั้ง setDefaultTimeout(30_000)
 export function sandbox() {
-  const root = mkdtempSync(join(tmpdir(), "stili-"));
+  const root = tempDir("stili-");
   process.env.STILI_HOME = join(root, "home");
   // เทสต์ต้องไม่เรียก claude จริง
   process.env.STILI_CLAUDE ??= "false";
