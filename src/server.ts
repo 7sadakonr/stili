@@ -61,6 +61,10 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
           .finally(() => settling.delete(t.id));
       }
     },
+    undelivered: (sid, agent, text) => {
+      const t = cliTasks(sid, "running")[0];
+      if (t) orchestrate(t, forward(agent, text));
+    },
     subagents: (sid, list) => {
       for (const t of cliTasks(sid, "running")) {
         store.updateTask(t.id, { steps: t.orchestrated ? progress(list, t.steps) : stepsOf(list, t.steps) });
@@ -178,7 +182,8 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
   function planned(t: store.Task, plan: { checks: string[]; tasks: { id: string; title: string; accept: string; instructions: string; after: string[]; role: string; model: string }[] }) {
     const steps: store.Step[] = plan.tasks.map((x) => {
       const old = t.steps?.find((s) => s.id === x.id && s.title === x.title);
-      return old ?? { id: x.id, title: x.title, accept: x.accept, instructions: x.instructions, after: x.after, role: x.role, status: "todo", attempts: 0, isolated: false };
+      const given = { accept: x.accept, instructions: x.instructions, after: x.after, role: x.role };
+      return old ? { ...old, ...given } : { id: x.id, title: x.title, ...given, status: "todo", attempts: 0, isolated: false };
     });
     const base = teams.autoTeam();
     const team = { ...t.team, name: base.name, members: [...base.members, ...plan.tasks.map((x) => teams.worker(x.id, x.title, x.role, x.model))] };
@@ -207,6 +212,43 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     const verdict = parseReview(last.report ?? "");
     return verdict?.pass ? { ...next, status: "done" } : { ...next, status: "failed", note: verdict?.reason || "ผู้ตรวจไม่ได้ให้ผล" };
   });
+
+  /** ข้อความถึง Orchestrator ของการ์ดที่กำลังทำ */
+  const orchestrate = (t: store.Task, text: string) => terminals.say(t.session!, cli.again(store.project(t.projectId)!, t, text));
+  const forward = (a: Sub, text: string) => `ส่งข้อความนี้ต่อให้ agent id ${a.id} (${a.title}) ด้วย SendMessage:\n${text}`;
+
+  /** หยุด สั่ง หรือให้ทำใหม่ เฉพาะส่วนของการ์ดที่กำลังทำ */
+  function control(path: string, t: store.Task, body: any): Response {
+    if (t.status !== "running" || !t.session) return json({ error: "การ์ดไม่ได้กำลังทำ" }, 409);
+    const sid = t.session;
+    const agents = terminals.agents(sid);
+    if (path === "/api/step/redo") {
+      const step = t.steps?.find((s) => s.id === body.stepId);
+      if (!step) return json({ error: "ไม่พบงานย่อย" }, 404);
+      if (!t.orchestrated) return json({ error: "การ์ดนี้ไม่มีแผนงานย่อย" }, 409);
+      // ผลตรวจ goal เดิมตัดสินจากงานก่อนทำใหม่ ใช้ไม่ได้แล้ว
+      terminals.forget(sid, agents.filter((a) => !a.parent && [step.id, "goal"].includes(stepOf(a.title))).map((a) => a.id));
+      store.updateTask(t.id, {
+        steps: store.findTask(t.id)!.steps!.map((s) => (s.id === step.id ? { ...s, status: "todo" as const, note: undefined, report: undefined, team: undefined, attempts: 0 } : s)),
+      });
+      orchestrate(t, `ผู้ใช้สั่งให้ทำงานย่อย ${step.id} (${step.title}) ใหม่ สร้าง stili:worker ตัวใหม่ description ขึ้นต้น ${step.id} แล้วให้ stili:reviewer ตรวจใหม่`);
+      return ok();
+    }
+    const agent = agents.find((a) => a.id === body.agentId);
+    if (!agent) return json({ error: "ไม่พบ agent" }, 404);
+    if (path === "/api/agent/stop") {
+      if (agent.status !== "doing") return json({ error: "agent นี้ไม่ได้ทำงานอยู่" }, 409);
+      terminals.stopAgent(sid, agent.id);
+      orchestrate(t, `ผู้ใช้สั่งหยุด ${agent.title} (id ${agent.id}) จากบอร์ด ไม่ต้องรอรายงานจากมัน งานส่วนนั้นยังไม่เสร็จ ถ้าจะสร้างตัวใหม่แทนให้เปลี่ยนวิธีจากเดิม`);
+      return ok();
+    }
+    const typed = String(body.text ?? "").trim().slice(0, 20_000);
+    if (!typed) return json({ error: "ข้อความว่าง" }, 400);
+    if (agent.status === "doing") terminals.tell(sid, agent.id, typed);
+    else orchestrate(t, forward(agent, typed));
+    store.updateTask(t.id, { asked: [...(t.asked ?? []), typed].slice(-5) });
+    return ok();
+  }
 
   /** หยุด claude ใน terminal จริง และงานย่อยที่ค้างบนการ์ด */
   function stopTerminal(sid: string) {
@@ -605,7 +647,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
       const mine = sessions.filter((s) => (p.git === false ? s.cwd === p.path || s.cwd.startsWith(`${p.path}/`) : store.repoRoot(s.cwd) === p.path));
       return { ...p, batching: store.batching(p), keepUp: p.keepUp !== false, autoPick: p.autoPick !== false, sessions: mine.length, busy: mine.some((s) => s.status === "busy") };
     }),
-    settings: { teamSize: store.teamSize(), allowAll: store.config().allowAll, unattended: store.config().unattended },
+    settings: { teamSize: store.teamSize(), allowAll: store.config().allowAll, unattended: store.config().unattended, stallMinutes: store.config().stallMinutes },
     lowDisk: lowDisk(),
     tasks: projects.flatMap((p) => keyed(p).map((t) => ({
       ...t, pr: t.status === "pr" && !t.batched ? prs.get(t.id) : undefined, satisfied: batch.satisfied(p, t), pending: batch.pending(t),
@@ -713,6 +755,7 @@ export function createServer(opts: { port: number; token: string; deps?: Partial
     }
     const task = store.findTask(String(body.taskId ?? ""));
     if (!task) return json({ error: "ไม่พบงาน" }, 404);
+    if (path === "/api/agent/stop" || path === "/api/agent/say" || path === "/api/step/redo") return control(path, task, body);
     if (path === "/api/tasks/move") {
       const to = String(body.to) as store.Status;
       if (!["backlog", "queued", "running", "stopped", "done", "closed"].includes(to)) return json({ error: "ไม่มีคอลัมน์นั้น" }, 400);

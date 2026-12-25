@@ -34,6 +34,7 @@ async function ensureServer(extra: string[] = []): Promise<Info> {
 const before = (g: any = {}) => ({
   description: g.description, subagent_type: g.subagent_type, model: g.model, name: g.name, command: g.command,
   file_path: g.file_path, notebook_path: g.notebook_path, task_id: g.task_id, run_in_background: g.run_in_background,
+  message: g.message?.slice?.(-6000),
   content: /[\\/]\.stili[\\/]plan\.json$/.test(g.file_path ?? "") ? g.content : undefined,
 });
 
@@ -63,6 +64,7 @@ async function hook() {
       // บล็อกสรุปผลอยู่ท้ายคำตอบ จึงเก็บจากท้าย
       last_assistant_message: i.last_assistant_message?.slice(-6000),
       agent_type: i.agent_type,
+      tool_response: i.tool_response?.agentId ? { agentId: i.tool_response.agentId } : undefined,
       background_tasks: i.background_tasks?.map((t: any) => ({ type: t.type, status: t.status })),
       tool: used && `${used.tool_name} ${used.tool_input?.file_path?.split("/").pop() ?? used.tool_input?.command ?? used.tool_input?.pattern ?? ""}`.slice(0, 80),
       prompt: i.prompt?.slice(0, 2000),
